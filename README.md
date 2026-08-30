@@ -1,0 +1,109 @@
+# gerber-check
+
+Checks a KiCad fab package against what you meant to build. It reads the
+exported gerbers and drill files — not the KiCad project — because the gerbers
+are what the factory builds.
+
+One file. No dependencies. No install. Doesn't need KiCad running.
+
+## Setup
+
+```bash
+curl -O https://raw.githubusercontent.com/ramalamadingdong/gerber-check/main/validate_gerbers.py
+python3 validate_gerbers.py --init      # writes board.toml
+python3 validate_gerbers.py ./fab/
+```
+
+That's it. Python 3.11 or newer, which every current distro and macOS `brew
+install python` already has.
+
+Exit code is non-zero if anything fails, so it drops straight into a Makefile,
+a CI job, or a pre-order gate.
+
+## What it catches
+
+Things that pass ERC, pass DRC, pass every fab export, and still ship a
+broken board:
+
+| Check | Why nothing else sees it |
+| --- | --- |
+| Signal traces on a layer you declared a plane | DRC doesn't know it's a plane. Breaks the reference for anything routed over it. |
+| Power nets at default trace width | Generated netclass patterns (`VCC*`, `VDD*`, `+*V`) match none of the usual net names. Nothing errors, the traces just come out thin. |
+| Missing mounting holes | Not netlist objects. Nothing emits them unless you write the pass, nothing checks unless you write this. |
+| Silkscreen past the board outline | The fab clips it. Boards print bare. |
+| Fiducials missing, collinear, or inside a keepout | Keepout rules ban pours, tracks and vias — not pads. |
+| Too few thermal vias under an exposed pad | No rule covers "enough". |
+| Keepout not actually clear, on any layer | You checked the layer you were looking at. |
+| RF trace over length budget | Nothing measures it. |
+
+## The frame assertion
+
+Every rectangle in `board.toml` is in absolute board coordinates. If your
+export lands the board somewhere else, those rectangles point at empty space,
+find no copper, and would otherwise report PASS — a keepout that passes
+because the checker looked in the wrong place.
+
+So set the outline you expect:
+
+```toml
+[frame]
+outline_bbox = [0.0, 0.0, 68.58, 53.34]
+tolerance_mm = 0.5
+```
+
+Without it, coordinate-based checks report SKIP instead of PASS.
+
+## board.toml
+
+The config is the point. Every rule you add is one you never have to remember
+again, and anything you find by hand becomes a line in here.
+
+```toml
+[layers]
+planes = ["In1_Cu", "In2_Cu"]
+
+[nets.power]
+patterns = ["VBUS", "VSYS", "+3V3", "GND", "VDD*"]
+min_width_mm = 0.30
+
+[mounting_holes]
+count = 4
+diameter_mm = 3.2
+
+[[keepouts]]
+name = "antenna"
+x1 = 100.0
+y1 = 80.0
+x2 = 112.0
+y2 = 88.0
+```
+
+`--init` writes a commented starter with all of it.
+
+Rules you don't configure report `SKIP`, not `PASS`. A check you haven't
+written isn't a check that passed.
+
+## Exporting from KiCad
+
+Turn on X2 attributes when you export. Net names and fiducial tags ride in
+those, and without them the net-aware checks have nothing to read.
+
+```bash
+kicad-cli pcb export gerbers --output fab/ board.kicad_pcb
+kicad-cli pcb export drill --output fab/ --format excellon board.kicad_pcb
+```
+
+## Tests
+
+`tests/make_test_package.py` writes a synthetic fab package with known defects
+— a thin power trace, a signal on a plane layer, silkscreen off the board
+edge, copper in a keepout — and with `--check` runs the checker against it
+and asserts every planted defect is caught.
+
+## Scope
+
+Runs on fab output. It says nothing about whether the board works —
+done and clean and fabricated isn't the same as working. It replaces the
+review pass you keep forgetting, not bring-up.
+
+MIT.
