@@ -9,7 +9,7 @@ One file. No dependencies. No install. Doesn't need KiCad running.
 ## Setup
 
 ```bash
-curl -O https://raw.githubusercontent.com/ramalamadingdong/gerber-check/main/validate_gerbers.py
+curl -O https://raw.githubusercontent.com/ramalamadingdong/gerber-check/master/validate_gerbers.py
 python3 validate_gerbers.py --init      # writes board.toml
 python3 validate_gerbers.py ./fab/
 ```
