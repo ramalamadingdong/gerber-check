@@ -6,6 +6,13 @@ are what the factory builds.
 
 One file. No dependencies. No install. Doesn't need KiCad running.
 
+Why this check is the one that pays, and the failures that motivated each
+rule, are written up at
+[mouro.ai/blog/pcb-design-with-ai](https://mouro.ai/blog/pcb-design-with-ai/).
+It came out of [pcb-agent](https://github.com/ramalamadingdong/pcb-agent),
+which designs the whole board an agent hands you; this is just the last
+gate, useful on any fab package from any tool.
+
 ## Setup
 
 ```bash
