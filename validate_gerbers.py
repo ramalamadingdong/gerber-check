@@ -131,6 +131,8 @@ class Flash:
     y: float
     aperture: Aperture
     net: str | None
+    component: str | None = None
+    pin: str | None = None
 
 
 @dataclass
@@ -140,6 +142,10 @@ class GerberLayer:
     draws: list[Draw] = field(default_factory=list)
     flashes: list[Flash] = field(default_factory=list)
     region_points: list[tuple[float, float]] = field(default_factory=list)
+    # G36/G37 regions as closed contours (a pour, a custom pad). The flat
+    # region_points list above cannot say whether a rectangle is COVERED by
+    # copper, only whether a corner of the copper happens to fall inside it.
+    regions: list[list[tuple[float, float]]] = field(default_factory=list)
 
     def bbox(self) -> tuple[float, float, float, float] | None:
         xs: list[float] = []
@@ -178,15 +184,48 @@ def parse_gerber(path: Path) -> GerberLayer:
     layer = GerberLayer(name=path.name, path=path)
 
     x_int, x_dec = 4, 6
+    y_int, y_dec = 4, 6
     scale_mm = 1.0  # multiplier applied after decimal placement
     apertures: dict[int, Aperture] = {}
     current_ap: Aperture | None = None
     current_net: str | None = None
+    current_component: str | None = None
+    current_pin: str | None = None
     pending_ap_function: str | None = None
-    interpolation = "linear"
+    interpolation = "linear"  # "linear" | "cw" | "ccw"
+    polarity_dark = True
     in_region = False
     cx = cy = 0.0
     have_pos = False
+    contour: list[tuple[float, float]] = []
+
+    def close_contour() -> None:
+        nonlocal contour
+        if len(contour) >= 3 and polarity_dark:
+            layer.regions.append(contour)
+        contour = []
+
+    def sample_gerber_arc(x0: float, y0: float, x1: float, y1: float,
+                          ci: float, cj: float, cw: bool) -> list[tuple[float, float]]:
+        ox, oy = x0 + ci, y0 + cj
+        rad = math.hypot(ci, cj)
+        if rad <= 1e-9:
+            return [(x0, y0), (x1, y1)]
+        a0 = math.atan2(y0 - oy, x0 - ox)
+        a1 = math.atan2(y1 - oy, x1 - ox)
+        two_pi = 2.0 * math.pi
+        if cw:
+            sweep = -((a0 - a1) % two_pi)
+            if abs(sweep) < 1e-9 and math.hypot(x1 - x0, y1 - y0) < 1e-6:
+                sweep = -two_pi
+        else:
+            sweep = (a1 - a0) % two_pi
+            if abs(sweep) < 1e-9 and math.hypot(x1 - x0, y1 - y0) < 1e-6:
+                sweep = two_pi
+        n = max(4, min(180, int(math.ceil(abs(sweep) / (math.pi / 18)))))
+        pts = [(ox + rad * math.cos(a0 + sweep * k / n),
+                oy + rad * math.sin(a0 + sweep * k / n)) for k in range(1, n)]
+        return [(x0, y0), *pts, (x1, y1)]
 
     # Split into extended commands and word commands while preserving order.
     tokens: list[tuple[str, str]] = []
@@ -223,8 +262,13 @@ def parse_gerber(path: Path) -> GerberLayer:
                     m = re.search(r"X(\d)(\d)Y(\d)(\d)", sub)
                     if m:
                         x_int, x_dec = int(m.group(1)), int(m.group(2))
+                        y_int, y_dec = int(m.group(3)), int(m.group(4))
                 elif sub.startswith("MO"):
                     scale_mm = 25.4 if "IN" in sub else 1.0
+                elif sub == "LPC":
+                    polarity_dark = False
+                elif sub == "LPD":
+                    polarity_dark = True
                 elif sub.startswith("AD"):
                     m = _AD.match(sub)
                     if m:
@@ -244,10 +288,21 @@ def parse_gerber(path: Path) -> GerberLayer:
                     pending_ap_function = sub.split(",", 1)[1]
                 elif sub.startswith("TO.N,"):
                     current_net = sub.split(",", 1)[1]
+                elif sub.startswith("TO.C,"):
+                    current_component = sub.split(",", 1)[1].strip() or None
+                elif sub.startswith("TO.P,"):
+                    parts = sub.split(",", 2)
+                    if len(parts) >= 3:
+                        current_component = parts[1].strip() or current_component
+                        current_pin = parts[2].strip() or None
                 elif sub.startswith("TD"):
                     target = sub[2:].strip()
                     if not target or target == ".N":
                         current_net = None
+                    if not target or target == ".C":
+                        current_component = None
+                    if not target or target == ".P":
+                        current_pin = None
                     if not target or target == ".AperFunction":
                         pending_ap_function = None
                 elif sub.startswith("TO") or sub.startswith("TF"):
@@ -259,15 +314,20 @@ def parse_gerber(path: Path) -> GerberLayer:
             continue
         if word.startswith("G36"):
             in_region = True
+            contour = []
             continue
         if word.startswith("G37"):
+            close_contour()
             in_region = False
             continue
         if word.startswith("G01"):
             interpolation = "linear"
             word = word[3:]
-        elif word.startswith("G02") or word.startswith("G03"):
-            interpolation = "arc"
+        elif word.startswith("G02"):
+            interpolation = "cw"
+            word = word[3:]
+        elif word.startswith("G03"):
+            interpolation = "ccw"
             word = word[3:]
         elif word.startswith("G75") or word.startswith("G74"):
             word = word[3:]
@@ -283,7 +343,7 @@ def parse_gerber(path: Path) -> GerberLayer:
         if "X" in coords:
             nx = to_units(coords["X"], x_dec)
         if "Y" in coords:
-            ny = to_units(coords["Y"], x_dec)
+            ny = to_units(coords["Y"], y_dec)
 
         if not dm:
             if coords:
@@ -292,25 +352,57 @@ def parse_gerber(path: Path) -> GerberLayer:
 
         op = dm.group(1)
         if op == "1":  # draw
-            if in_region:
-                layer.region_points.append((nx, ny))
+            is_arc = interpolation in ("cw", "ccw") and ("I" in coords or "J" in coords)
+            if is_arc and have_pos:
+                ci = to_units(coords["I"], x_dec) if "I" in coords else 0.0
+                cj = to_units(coords["J"], y_dec) if "J" in coords else 0.0
+                arc_pts = sample_gerber_arc(cx, cy, nx, ny, ci, cj, interpolation == "cw")
             else:
+                arc_pts = None
+
+            if in_region:
+                if arc_pts:
+                    for px, py in arc_pts[1:]:
+                        if polarity_dark:
+                            layer.region_points.append((px, py))
+                        if not contour and have_pos:
+                            contour.append((cx, cy))
+                        contour.append((px, py))
+                else:
+                    if polarity_dark:
+                        layer.region_points.append((nx, ny))
+                    if not contour and have_pos:
+                        contour.append((cx, cy))
+                    contour.append((nx, ny))
+            elif polarity_dark:
                 width = current_ap.width if current_ap else None
-                if have_pos:
+                if arc_pts:
+                    for k in range(len(arc_pts) - 1):
+                        a, b_pt = arc_pts[k], arc_pts[k + 1]
+                        layer.draws.append(
+                            Draw(a[0], a[1], b_pt[0], b_pt[1], width, current_net, in_region)
+                        )
+                elif have_pos:
                     layer.draws.append(
                         Draw(cx, cy, nx, ny, width, current_net, in_region)
                     )
             cx, cy, have_pos = nx, ny, True
         elif op == "2":  # move
             if in_region:
-                layer.region_points.append((nx, ny))
+                if polarity_dark:
+                    layer.region_points.append((nx, ny))
+                close_contour()  # D02 inside a region starts a new contour
+                contour.append((nx, ny))
             cx, cy, have_pos = nx, ny, True
         elif op == "3":  # flash
-            if current_ap:
-                layer.flashes.append(Flash(nx, ny, current_ap, current_net))
+            if current_ap and polarity_dark:
+                layer.flashes.append(
+                    Flash(nx, ny, current_ap, current_net, current_component, current_pin)
+                )
             cx, cy, have_pos = nx, ny, True
 
-    _ = interpolation, x_int
+    close_contour()
+    _ = interpolation, x_int, y_int
     return layer
 
 
@@ -325,13 +417,17 @@ class Hole:
     y: float
     diameter: float
     plated: bool
+    function: str | None = None
 
 
 def parse_drill(path: Path) -> list[Hole]:
     text = path.read_text(errors="replace")
     holes: list[Hole] = []
     tools: dict[int, float] = {}
+    tool_funcs: dict[int, str | None] = {}
+    pending_func: str | None = None
     current = 0.0
+    current_func: str | None = None
     metric = "METRIC" in text or "M71" in text
     scale = 1.0 if metric else 25.4
     plated = "TZ" not in text  # refined below by header
@@ -352,13 +448,22 @@ def parse_drill(path: Path) -> list[Hole]:
         if line in ("%", "M95"):
             in_body = True
             continue
+        fm = re.match(r"^;\s*#@!\s*TA\.AperFunction,(.+)$", line)
+        if fm:
+            pending_func = fm.group(1).strip()
+            continue
         m = re.match(r"^T(\d+)C([\d.]+)", line)
         if m:
-            tools[int(m.group(1))] = float(m.group(2)) * scale
+            tnum = int(m.group(1))
+            tools[tnum] = float(m.group(2)) * scale
+            tool_funcs[tnum] = pending_func
+            pending_func = None
             continue
         m = re.fullmatch(r"T(\d+)", line)
         if m:
-            current = tools.get(int(m.group(1)), 0.0)
+            tnum = int(m.group(1))
+            current = tools.get(tnum, 0.0)
+            current_func = tool_funcs.get(tnum)
             continue
         m = re.match(r"^X([+-]?[\d.]+)Y([+-]?[\d.]+)", line)
         if m and in_body:
@@ -367,7 +472,7 @@ def parse_drill(path: Path) -> list[Hole]:
                     return float(raw) * scale
                 return int(raw) / (10**decimals) * scale
 
-            holes.append(Hole(val(m.group(1)), val(m.group(2)), current, plated))
+            holes.append(Hole(val(m.group(1)), val(m.group(2)), current, plated, current_func))
     return holes
 
 
@@ -378,12 +483,23 @@ def parse_drill(path: Path) -> list[Hole]:
 LAYER_ALIASES = {
     "f_cu": "F_Cu",
     "b_cu": "B_Cu",
+    "f_mask": "F_Mask",
+    "b_mask": "B_Mask",
     "f_silkscreen": "F_Silkscreen",
     "b_silkscreen": "B_Silkscreen",
     "f_silks": "F_Silkscreen",
     "b_silks": "B_Silkscreen",
     "edge_cuts": "Edge_Cuts",
 }
+
+
+# The per-layer ("Protel") extensions, for a file whose name says nothing.
+LAYER_SUFFIXES = {
+    ".gtl": "F_Cu", ".gbl": "B_Cu", ".gts": "F_Mask", ".gbs": "B_Mask",
+    ".gto": "F_Silkscreen", ".gbo": "B_Silkscreen", ".gm1": "Edge_Cuts", ".gko": "Edge_Cuts",
+}
+# Anything that may be a gerber: .gbr, .ger, .gtl, .g1 ... .g30, .gm1, .pho, .art.
+GERBER_SUFFIX = re.compile(r"\.(g[a-z0-9]{1,3}|pho|art)$")
 
 
 def canonical_layer(filename: str) -> str | None:
@@ -397,10 +513,40 @@ def canonical_layer(filename: str) -> str | None:
     return None
 
 
+def layer_from_attribute(path: Path) -> str | None:
+    """The layer a gerber says it is, from its X2 file attribute:
+    `%TF.FileFunction,Copper,L2,Inr*%` (or the `G04 #@! TF...` comment form)."""
+    with path.open(errors="replace") as fh:
+        head = fh.read(8192)
+    m = re.search(r"TF\.FileFunction,([^*]+)\*", head)
+    if not m:
+        return None
+    f = [x.strip() for x in m.group(1).split(",")]
+    side = {"Top": "F", "Bot": "B"}.get(f[-1])
+    if f[0] == "Copper" and len(f) >= 3:
+        n = re.fullmatch(r"L(\d+)", f[1])
+        side = {"Top": "F", "Bot": "B"}.get(f[2])
+        return f"{side}_Cu" if side else f"In{int(n.group(1)) - 1}_Cu" if n else None
+    if f[0] == "Profile":
+        return "Edge_Cuts"
+    if side and f[0] in ("Soldermask", "Legend"):
+        return f"{side}_{'Mask' if f[0] == 'Soldermask' else 'Silkscreen'}"
+    return None
+
+
+def layer_of(path: Path) -> str | None:
+    """Name first, then what the file says it is, then its extension."""
+    suffix = path.suffix.lower()
+    inner = re.fullmatch(r"\.g(\d+)", suffix)
+    return (canonical_layer(path.name) or layer_from_attribute(path)
+            or LAYER_SUFFIXES.get(suffix) or (f"In{int(inner.group(1))}_Cu" if inner else None))
+
+
 @dataclass
 class FabPackage:
     root: Path
     copper: dict[str, GerberLayer] = field(default_factory=dict)
+    mask: dict[str, GerberLayer] = field(default_factory=dict)
     silk: dict[str, GerberLayer] = field(default_factory=dict)
     outline: GerberLayer | None = None
     holes: list[Hole] = field(default_factory=list)
@@ -410,6 +556,15 @@ class FabPackage:
     # None = not configured, True = outline matched, False = mismatch.
     # Coordinate-based checks must not report PASS unless this is True.
     frame_verified: bool | None = None
+    # IPC-D-356 netlist(s) in the package, and the netlist.csv to hold them to
+    ipc356: list[Path] = field(default_factory=list)
+    netlist_csv: Path | None = None
+    # the .kicad_pcb this package claims to be the export of (--board)
+    board: Path | None = None
+    # the directory board.toml lives in: build/assembly.json is beside it
+    config_dir: Path | None = None
+    # "layer: a.gbr, b.gbr" for every layer that two files claimed
+    duplicates: list[str] = field(default_factory=list)
 
 
 def load_package(root: Path) -> FabPackage:
@@ -417,6 +572,9 @@ def load_package(root: Path) -> FabPackage:
     files = sorted(p for p in root.rglob("*") if p.is_file())
     for p in files:
         suffix = p.suffix.lower()
+        if suffix in (".d356", ".ipc", ".356"):
+            pkg.ipc356.append(p)
+            continue
         if suffix == ".gbrjob":
             try:
                 pkg.job = json.loads(p.read_text(errors="replace"))
@@ -427,18 +585,24 @@ def load_package(root: Path) -> FabPackage:
             pkg.drill_files.append(p)
             pkg.holes += parse_drill(p)
             continue
-        if suffix not in (".gbr", ".gbl", ".gtl", ".gts", ".gto", ".gm1", ".g2", ".g3"):
+        if not GERBER_SUFFIX.fullmatch(suffix):
             continue
-        name = canonical_layer(p.name)
+        name = layer_of(p)
         if name is None:
             pkg.unknown.append(p)
             continue
         layer = parse_gerber(p)
         layer.name = name
+        prev = (pkg.outline if name == "Edge_Cuts"
+                else pkg.copper.get(name) or pkg.mask.get(name) or pkg.silk.get(name))
+        if prev is not None:
+            pkg.duplicates.append(f"{name}: {prev.path.name}, {p.name}")
         if name == "Edge_Cuts":
             pkg.outline = layer
         elif name.endswith("_Cu"):
             pkg.copper[name] = layer
+        elif name.endswith("_Mask"):
+            pkg.mask[name] = layer
         elif "Silk" in name:
             pkg.silk[name] = layer
     return pkg
@@ -455,16 +619,232 @@ def in_rect(x: float, y: float, r: dict) -> bool:
     return x1 <= x <= x2 and y1 <= y <= y2
 
 
-def seg_hits_rect(d: Draw, r: dict) -> bool:
-    if in_rect(d.x1, d.y1, r) or in_rect(d.x2, d.y2, r):
+def _rect(r: dict) -> tuple[float, float, float, float]:
+    x1, x2 = sorted((float(r["x1"]), float(r["x2"])))
+    y1, y2 = sorted((float(r["y1"]), float(r["y2"])))
+    return x1, y1, x2, y2
+
+
+def _segs_cross(p1, p2, p3, p4) -> bool:
+    def orient(a, b, c) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    def on(a, b, c) -> bool:
+        return (min(a[0], b[0]) <= c[0] <= max(a[0], b[0])
+                and min(a[1], b[1]) <= c[1] <= max(a[1], b[1]))
+
+    d1, d2 = orient(p3, p4, p1), orient(p3, p4, p2)
+    d3, d4 = orient(p1, p2, p3), orient(p1, p2, p4)
+    if ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)) and d1 and d2 and d3 and d4:
         return True
-    # cheap: sample along the segment
-    steps = max(2, int(d.length / 0.2))
-    for i in range(steps + 1):
-        t = i / steps
-        if in_rect(d.x1 + (d.x2 - d.x1) * t, d.y1 + (d.y2 - d.y1) * t, r):
+    return ((d1 == 0 and on(p3, p4, p1)) or (d2 == 0 and on(p3, p4, p2))
+            or (d3 == 0 and on(p1, p2, p3)) or (d4 == 0 and on(p1, p2, p4)))
+
+
+def _pt_seg_dist(px, py, ax, ay, bx, by) -> float:
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / L2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def seg_rect_distance(ax, ay, bx, by, r: dict) -> float:
+    """Exact distance from a segment to a rectangle; 0 if they touch."""
+    x1, y1, x2, y2 = _rect(r)
+    if (x1 <= ax <= x2 and y1 <= ay <= y2) or (x1 <= bx <= x2 and y1 <= by <= y2):
+        return 0.0
+    corners = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+    edges = list(zip(corners, corners[1:] + corners[:1]))
+    if any(_segs_cross((ax, ay), (bx, by), c, d) for c, d in edges):
+        return 0.0
+    best = min(_pt_seg_dist(cx, cy, ax, ay, bx, by) for cx, cy in corners)
+    for (cx1, cy1), (cx2, cy2) in edges:
+        best = min(best, _pt_seg_dist(ax, ay, cx1, cy1, cx2, cy2),
+                   _pt_seg_dist(bx, by, cx1, cy1, cx2, cy2))
+    return best
+
+
+def point_in_polygon(x: float, y: float, poly: list[tuple[float, float]]) -> bool:
+    """Even-odd rule. KiCad plots a pour with holes as ONE fractured contour
+    (the hole joined to the outside by a zero-width slit), which even-odd
+    reads correctly: a point in the hole is outside."""
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        xa, ya = poly[i]
+        xb, yb = poly[(i + 1) % n]
+        if (ya > y) != (yb > y):
+            if x < xa + (y - ya) * (xb - xa) / (yb - ya):
+                inside = not inside
+    return inside
+
+
+def region_hits_rect(poly: list[tuple[float, float]], r: dict) -> bool:
+    """True if a filled contour puts copper inside the rectangle.
+
+    Three ways in, and the vertex test alone sees only the first: a vertex
+    inside the rectangle, an edge crossing it, or the rectangle sitting
+    wholly inside the copper (a pour flooded straight across a keepout has
+    every vertex out at the board outline).
+    """
+    x1, y1, x2, y2 = _rect(r)
+    if any(x1 <= px <= x2 and y1 <= py <= y2 for px, py in poly):
+        return True
+    n = len(poly)
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        if seg_rect_distance(a[0], a[1], b[0], b[1], r) == 0.0:
             return True
-    return False
+    return point_in_polygon((x1 + x2) / 2, (y1 + y2) / 2, poly)
+
+
+def flash_half_extent(ap: Aperture) -> tuple[float, float]:
+    """Half width/height of a flashed aperture, including KiCad's RoundRect macro."""
+    if ap.shape == "C" and ap.params:
+        return ap.params[0] / 2, ap.params[0] / 2
+    if ap.shape in ("R", "O") and len(ap.params) >= 2:
+        return ap.params[0] / 2, ap.params[1] / 2
+    if ap.shape == "P" and ap.params:
+        return ap.params[0] / 2, ap.params[0] / 2
+    if ap.shape.lower().startswith("roundrect") and len(ap.params) >= 9:
+        r = ap.params[0]
+        corners = [
+            (ap.params[1], ap.params[2]),
+            (ap.params[3], ap.params[4]),
+            (ap.params[5], ap.params[6]),
+            (ap.params[7], ap.params[8]),
+        ]
+        if len(ap.params) >= 10 and ap.params[9] != 0.0:
+            ang = math.radians(ap.params[9])
+            ca, sa = math.cos(ang), math.sin(ang)
+            corners = [(x * ca - y * sa, x * sa + y * ca) for x, y in corners]
+        hw = max(abs(x) for x, _ in corners) + r
+        hh = max(abs(y) for _, y in corners) + r
+        return hw, hh
+    shape = flash_outline(ap)
+    if shape:
+        pts, r = shape
+        return (max(abs(x) for x, _ in pts) + r, max(abs(y) for _, y in pts) + r)
+    return 0.0, 0.0
+
+
+def flash_outline(ap: Aperture) -> tuple[list[tuple[float, float]], float] | None:
+    """(polygon, inflate radius) of a KiCad macro aperture, aperture-local mm.
+
+    KiCad flashes any pad that is not an axis-aligned circle/rect/oval through
+    one of four macros, and a pad on a part turned to 30 or 45 degrees is
+    exactly that. Read as "unknown shape" such a pad was a bare point: a
+    keepout it overlapped by half a pad passed.
+
+      RoundRect  radius, four corners, rotation      (corners already turned)
+      RotRect    width, height, rotation
+      HorizOval  width, start x/y, end x/y           (a stroked segment)
+      FreePolyN  x/y pairs ..., rotation
+    """
+    name, p = ap.shape.lower(), ap.params
+
+    def turn(pts, deg):
+        if not deg:
+            return pts
+        ca, sa = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+        return [(x * ca - y * sa, x * sa + y * ca) for x, y in pts]
+
+    if name.startswith("roundrect") and len(p) >= 9:
+        pts = [(p[1], p[2]), (p[3], p[4]), (p[5], p[6]), (p[7], p[8])]
+        return turn(pts, p[9] if len(p) >= 10 else 0.0), p[0]
+    if name.startswith("rotrect") and len(p) >= 3:
+        hw, hh = p[0] / 2, p[1] / 2
+        return turn([(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)], p[2]), 0.0
+    if name.startswith("horizoval") and len(p) >= 5:
+        return [(p[1], p[2]), (p[3], p[4])], p[0] / 2
+    if name.startswith("freepoly") and len(p) >= 7:
+        body = p[:-1] if len(p) % 2 else p
+        pts = list(zip(body[0::2], body[1::2]))
+        return turn(pts, p[-1] if len(p) % 2 else 0.0), 0.0
+    return None
+
+
+def point_to_flash_dist(px: float, py: float, f: Flash) -> float:
+    """Exact distance from (px, py) to the boundary of flash f (0 if inside)."""
+    ap = f.aperture
+    if ap.shape == "C" and ap.params:
+        return max(0.0, math.hypot(px - f.x, py - f.y) - ap.params[0] / 2.0)
+    hw, hh = flash_half_extent(ap)
+    if ap.shape.lower().startswith("roundrect") and len(ap.params) >= 9:
+        r = ap.params[0]
+        ihw, ihh = max(0.0, hw - r), max(0.0, hh - r)
+        dx = max(abs(px - f.x) - ihw, 0.0)
+        dy = max(abs(py - f.y) - ihh, 0.0)
+        return max(0.0, math.hypot(dx, dy) - r)
+    dx = max(abs(px - f.x) - hw, 0.0)
+    dy = max(abs(py - f.y) - hh, 0.0)
+    return math.hypot(dx, dy)
+
+
+def point_to_polygon_dist(px: float, py: float, poly: list[tuple[float, float]]) -> float:
+    """Distance from (px, py) to a filled polygon (0 if inside)."""
+    if point_in_polygon(px, py, poly):
+        return 0.0
+    n = len(poly)
+    if n == 0:
+        return float("inf")
+    return min(
+        _pt_seg_dist(px, py, poly[i][0], poly[i][1], poly[(i + 1) % n][0], poly[(i + 1) % n][1])
+        for i in range(n)
+    )
+
+
+def flash_hits_rect(f: Flash, r: dict) -> bool:
+    x1, y1, x2, y2 = _rect(r)
+    hw, hh = flash_half_extent(f.aperture)
+    if not (hw or hh):
+        return in_rect(f.x, f.y, r)
+    if f.aperture.shape == "C":
+        return seg_rect_distance(f.x, f.y, f.x, f.y, r) < hw
+    if not (f.x + hw > x1 and f.x - hw < x2 and f.y + hh > y1 and f.y - hh < y2):
+        return False            # bounding boxes apart: cannot touch
+    shape = flash_outline(f.aperture)
+    if shape is None:
+        return True
+    # A rotated pad's bounding box is bigger than its copper; measure the copper.
+    pts, rad = shape
+    poly = [(f.x + px, f.y + py) for px, py in pts]
+    if len(poly) >= 3 and region_hits_rect(poly, r):
+        return True
+    n = len(poly)
+    edges = [(poly[i], poly[(i + 1) % n]) for i in range(n if n > 2 else n - 1)]
+    return any(seg_rect_distance(a[0], a[1], b[0], b[1], r) < rad for a, b in edges)
+
+
+def draw_hits_rect(d: Draw, r: dict) -> bool:
+    """A track is copper as wide as its aperture, not a centreline."""
+    dist = seg_rect_distance(d.x1, d.y1, d.x2, d.y2, r)
+    return dist == 0.0 or dist < (d.width or 0.0) / 2
+
+
+def config_layer(name: str) -> str:
+    """board.toml layer name -> the name the package is keyed by. `F.Cu`
+    and `F_Cu` are the same layer; a spelling the package does not know is
+    returned unchanged so the caller can FAIL on it."""
+    return str(name).strip().replace(".", "_")
+
+
+def worst_collinear_deviation(pts: list[tuple[float, float]]) -> float:
+    """How far from a line the best-spread triple of points is.
+
+    For each triple: its smallest altitude, i.e. twice the area over the
+    LONGEST side. Dividing by whichever two points happen to be listed first
+    makes the answer depend on the order of the list.
+    """
+    worst = 0.0
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            for k in range(j + 1, len(pts)):
+                a, b, c = pts[i], pts[j], pts[k]
+                area2 = abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]))
+                base = max(math.dist(a, b), math.dist(b, c), math.dist(a, c))
+                worst = max(worst, area2 / base if base else 0.0)
+    return worst
 
 
 def net_matches(net: str | None, patterns: list[str]) -> bool:
@@ -486,7 +866,30 @@ def check_package_sane(pkg: FabPackage, cfg: dict, rep: Report) -> None:
     if not pkg.copper:
         rep.bad("package/copper", f"no copper gerbers found in {pkg.root}")
         return
-    rep.ok("package/copper", f"{len(pkg.copper)} layers: {', '.join(sorted(pkg.copper))}")
+    want = (cfg.get("build") or {}).get("layers")
+    names = ", ".join(sorted(pkg.copper))
+    if pkg.duplicates:
+        rep.bad("package/duplicates",
+                "more than one file for the same layer (a stale export left "
+                "in the directory?): " + "; ".join(pkg.duplicates[:4]))
+    if want is None:
+        rep.ok("package/copper", f"{len(pkg.copper)} layers: {names}")
+        rep.skip("package/layer-count",
+                 "no [build] layers in config — nothing says how many copper "
+                 "layers this board should have")
+    elif len(pkg.copper) != int(want):
+        rep.bad("package/copper",
+                f"{len(pkg.copper)} copper layers ({names}), [build] layers says {want}")
+    else:
+        rep.ok("package/copper", f"{len(pkg.copper)} layers: {names}")
+    # The export's own job file says how many copper layers it wrote.
+    try:
+        said = int(pkg.job["GeneralSpecs"]["LayerNumber"])
+    except (KeyError, TypeError, ValueError):
+        said = None
+    if said is not None and said != len(pkg.copper):
+        rep.bad("package/job", f"the .gbrjob says {said} copper layers, {len(pkg.copper)} were "
+                               f"read ({names}): a layer is missing or was not recognised")
     if pkg.outline is None:
         rep.bad("package/outline", "no Edge_Cuts gerber — fab has no board shape")
     else:
@@ -505,6 +908,38 @@ def check_package_sane(pkg: FabPackage, cfg: dict, rep: Report) -> None:
             f"{len(pkg.unknown)} file(s) not matched to a layer: "
             + ", ".join(p.name for p in pkg.unknown[:4]),
         )
+
+
+def check_source(pkg: FabPackage, cfg: dict, rep: Report) -> None:
+    """Is this package the export of the board that was just checked?
+
+    Every other gate in `make check` reads the board; this one reads a
+    directory that an earlier `make export` filled. Re-route or rebuild
+    without exporting again and the two no longer describe the same board,
+    while every check here still passes -- on the old one.
+    """
+    if pkg.board is None:
+        rep.skip("package/source", "no --board given: nothing ties this package "
+                                   "to a board file")
+        return
+    stamp = pkg.root / "source.json"
+    if not stamp.exists():
+        rep.bad("package/source", f"no source.json in {pkg.root}: cannot tell which "
+                                  "board this package came from. Re-export")
+        return
+    import hashlib
+    try:
+        want = json.loads(stamp.read_text(encoding="utf-8")).get("sha256")
+    except Exception:
+        want = None
+    if not pkg.board.exists():
+        rep.bad("package/source", f"{pkg.board}: board not found")
+    elif want != hashlib.sha256(pkg.board.read_bytes()).hexdigest():
+        rep.bad("package/source", f"{pkg.board.name} has changed since this package "
+                                  "was exported. The gerbers are of an older board. "
+                                  "Re-export, then check again")
+    else:
+        rep.ok("package/source", f"exported from {pkg.board.name} as it is now")
 
 
 def check_frame(pkg: FabPackage, cfg: dict, rep: Report) -> None:
@@ -565,7 +1000,8 @@ def check_planes_clean(pkg: FabPackage, cfg: dict, rep: Report) -> None:
         rep.skip("planes/no-signal", "no plane layers declared in config")
         return
     for pname in planes:
-        layer = pkg.copper.get(pname)
+        cname = config_layer(pname)
+        layer = pkg.copper.get(cname)
         if layer is None:
             rep.bad("planes/no-signal", f"{pname} declared a plane but not in the package")
             continue
@@ -655,16 +1091,50 @@ def check_power_widths(pkg: FabPackage, cfg: dict, rep: Report) -> None:
             f"no traces matched {patterns} — check your netclass patterns match real net names",
         )
         return
+    # The ledger: [[nets.power.accept]] net, layer (optional), min_width_mm,
+    # reason. Thin copper on a power net that is thin for a reason someone
+    # will stand behind (a sense tap, a part whose pad is narrower than the
+    # rule). It names the net and a floor, so it cannot hide a thinner trace
+    # or another net, and an entry that matches nothing fails as stale.
+    ledger = pw.get("accept") or []
+    used = [False] * len(ledger)
+    accepted: list[str] = []
+    for key in sorted(thin):
+        net_layer = key.split(" ")[0]
+        net, _, lname = net_layer.partition("@")
+        for i, a in enumerate(ledger):
+            if not str(a.get("reason", "")).strip() or a.get("min_width_mm") is None:
+                rep.bad("power/width", f"[[nets.power.accept]] #{i + 1} needs net, "
+                                       f"min_width_mm and a reason")
+                return
+            if not net_matches(net, [str(a.get("net", ""))]):
+                continue
+            if a.get("layer") and str(a["layer"]).replace(".", "_") != lname.replace(".", "_"):
+                continue
+            if thin[key] < float(a["min_width_mm"]) - 1e-6:
+                continue
+            used[i] = True
+            accepted.append(f"{key} {thin[key]:.3f}mm ({a['reason']})")
+            del thin[key]
+            break
+    stale = [str(a.get("net")) for a, u in zip(ledger, used) if not u]
+    if stale:
+        rep.bad("power/width", f"[[nets.power.accept]] entries match nothing on this "
+                               f"board: {', '.join(stale)} -- remove them, or the thin "
+                               f"copper they covered is gone or thinner than they allow")
+        return
     if thin:
         detail = ", ".join(f"{k} {v:.3f}mm" for k, v in sorted(thin.items())[:6])
         rep.bad("power/width", f"below {min_w}mm: {detail}")
     else:
         note = ""
+        if accepted:
+            note += f"; accepted: {'; '.join(accepted[:4])}"
         if stub_note:
             n_chains = sum(c for c, _ in stub_note.values())
             total = sum(t for _, t in stub_note.values())
-            note = (f"; {n_chains} plane-fed escape stub(s) exempted "
-                    f"({total:.1f}mm, all chains <= {stub_max}mm)")
+            note += (f"; {n_chains} plane-fed escape stub(s) exempted "
+                     f"({total:.1f}mm, all chains <= {stub_max}mm)")
         rep.ok("power/width", f"{len(seen)} power nets all >= {min_w}mm{note}")
 
 
@@ -678,12 +1148,39 @@ def check_silk_inside(pkg: FabPackage, cfg: dict, rep: Report) -> None:
         return
     margin = float(cfg.get("silkscreen", {}).get("margin_mm", 0.0))
     x1, y1, x2, y2 = bb[0] + margin, bb[1] + margin, bb[2] - margin, bb[3] - margin
+    # The ledger: [[silkscreen.accept]] x1, y1, x2, y2 (board frame mm, may
+    # reach past the outline), reason, layer (optional). For a part whose
+    # body overhangs the edge by design (an edge connector, a jack): its
+    # outline is drawn where the part is, and the fab clipping it is
+    # expected. A rectangle, so it cannot excuse silk anywhere else, and an
+    # entry with no silk in it fails as stale.
+    ledger = cfg.get("silkscreen", {}).get("accept") or []
+    used = [False] * len(ledger)
+    for i, a in enumerate(ledger):
+        if not str(a.get("reason", "")).strip() or not all(k in a for k in ("x1", "y1", "x2", "y2")):
+            rep.bad("silk/accept", f"[[silkscreen.accept]] #{i + 1} needs x1, y1, x2, y2 "
+                                   f"and a reason")
+            return
+
+    def excused(lname: str, px: float, py: float) -> bool:
+        for i, a in enumerate(ledger):
+            if a.get("layer") and str(a["layer"]).replace(".", "_") != lname.replace(".", "_"):
+                continue
+            ax1, ax2 = sorted((float(a["x1"]), float(a["x2"])))
+            ay1, ay2 = sorted((float(a["y1"]), float(a["y2"])))
+            if ax1 <= px <= ax2 and ay1 <= py <= ay2:
+                used[i] = True
+                return True
+        return False
+
     for lname, layer in pkg.silk.items():
-        outside = [
+        beyond = [
             (px, py)
             for px, py in layer.all_points()
             if not (x1 <= px <= x2 and y1 <= py <= y2)
         ]
+        outside = [pt for pt in beyond if not excused(lname, *pt)]
+        n_acc = len(beyond) - len(outside)
         if outside:
             sample = ", ".join(f"({px:.2f},{py:.2f})" for px, py in outside[:3])
             rep.bad(
@@ -691,7 +1188,12 @@ def check_silk_inside(pkg: FabPackage, cfg: dict, rep: Report) -> None:
                 f"{len(outside)} points outside the board outline — fab will clip: {sample}",
             )
         else:
-            rep.ok(f"silk/{lname}", "all inside outline")
+            rep.ok(f"silk/{lname}", "all inside outline" if not n_acc else
+                   f"inside the outline but for {n_acc} point(s) in accepted overhang area(s)")
+    stale = [str(a.get("name") or f"#{i + 1}") for i, (a, u) in enumerate(zip(ledger, used)) if not u]
+    if stale:
+        rep.bad("silk/accept", f"[[silkscreen.accept]] entries with no silk past the "
+                               f"outline in them: {', '.join(stale)} -- remove them")
 
 
 def check_mounting_holes(pkg: FabPackage, cfg: dict, rep: Report) -> None:
@@ -720,11 +1222,12 @@ def check_fiducials(pkg: FabPackage, cfg: dict, rep: Report) -> None:
     if not want:
         rep.skip("fiducials", "no fiducial rule in config")
         return
-    pts: list[tuple[float, float]] = []
-    for layer in pkg.copper.values():
+    fids: list[tuple[str, Flash]] = []
+    for lname, layer in pkg.copper.items():
         for f in layer.flashes:
             if f.aperture.function and "fiducial" in f.aperture.function.lower():
-                pts.append((f.x, f.y))
+                fids.append((lname, f))
+    pts: list[tuple[float, float]] = [(f.x, f.y) for _ln, f in fids]
     if not pts:
         rep.bad(
             "fiducials/count",
@@ -738,17 +1241,7 @@ def check_fiducials(pkg: FabPackage, cfg: dict, rep: Report) -> None:
         rep.ok("fiducials/count", f"{len(pts)} found")
 
     if len(pts) >= 3:
-        worst = 0.0
-        for i in range(len(pts)):
-            for j in range(i + 1, len(pts)):
-                for k in range(j + 1, len(pts)):
-                    a, b, c = pts[i], pts[j], pts[k]
-                    area2 = abs(
-                        (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
-                    )
-                    base = math.hypot(b[0] - a[0], b[1] - a[1])
-                    dev = area2 / base if base else 0.0
-                    worst = max(worst, dev)
+        worst = worst_collinear_deviation(pts)
         min_dev = float(fd.get("min_collinear_deviation_mm", 1.0))
         if worst < min_dev:
             rep.bad(
@@ -759,14 +1252,35 @@ def check_fiducials(pkg: FabPackage, cfg: dict, rep: Report) -> None:
         else:
             rep.ok("fiducials/collinear", f"{worst:.2f}mm off-axis")
 
-    for ko in cfg.get("keepouts", []):
-        inside = [p for p in pts if in_rect(p[0], p[1], ko)]
-        if inside:
-            rep.bad(
-                "fiducials/keepout",
-                f"{len(inside)} fiducial(s) inside keepout '{ko.get('name','?')}' "
-                "(keepout rules ban pours/tracks/vias, not pads)",
-            )
+    if cfg.get("keepouts"):
+        note = _frame_note(pkg)
+        if note:
+            rep.skip("fiducials/keepout", f"cannot check fiducials against keepouts: {note}")
+        else:
+            for ko in cfg.get("keepouts", []):
+                if bool(ko.get("allow_pads", False)):
+                    continue
+                ko_layers = {config_layer(n) for n in (ko.get("layers") or list(pkg.copper))}
+                inside = [
+                    f for lname, f in fids
+                    if lname in ko_layers and flash_hits_rect(f, ko)
+                ]
+                if inside:
+                    rep.bad(
+                        "fiducials/keepout",
+                        f"{len(inside)} fiducial(s) inside keepout '{ko.get('name','?')}' "
+                        "(keepout rules ban pours/tracks/vias, not pads)",
+                    )
+
+
+def flash_kind(f: Flash) -> str | None:
+    """'pad', 'via', or None when the gerber carries no X2 attribute to say."""
+    fn = (f.aperture.function or "").lower()
+    if "viapad" in fn:
+        return "via"
+    if f.component or "pad" in fn:
+        return "pad"
+    return None
 
 
 def check_keepouts(pkg: FabPackage, cfg: dict, rep: Report) -> None:
@@ -776,7 +1290,7 @@ def check_keepouts(pkg: FabPackage, cfg: dict, rep: Report) -> None:
         return
     for ko in keepouts:
         name = ko.get("name", "keepout")
-        layers = ko.get("layers") or list(pkg.copper)
+        layers = [config_layer(n) for n in ko.get("layers") or list(pkg.copper)]
         # Test the strict INTERIOR: a pour correctly carved around the
         # keepout leaves polygon vertices exactly ON the boundary line,
         # and flagging those would fail every fill that did the right
@@ -786,17 +1300,44 @@ def check_keepouts(pkg: FabPackage, cfg: dict, rep: Report) -> None:
         y1, y2 = sorted((float(ko["y1"]), float(ko["y2"])))
         inner = {"x1": x1 + eps, "y1": y1 + eps, "x2": x2 - eps, "y2": y2 - eps}
         hits: dict[str, int] = {}
+        # A layer the keepout names that is not in the package was never
+        # looked at. That is a FAIL, not "clear": a typo'd layer name or a
+        # dropped gerber would otherwise pass forever.
+        absent = [lname for lname in layers if lname not in pkg.copper]
+        if absent:
+            rep.bad(f"keepouts/{name}",
+                    f"layer(s) not in the package, so not checked: {', '.join(absent)} "
+                    f"(package has {', '.join(sorted(pkg.copper)) or 'no copper'})")
+            continue
+        # The same opt-outs add_keepouts.py and check_placement.py honour.
+        # A flash is a pad or a via and the X2 attributes say which; without
+        # them it is counted as whatever is NOT allowed, never waved through.
+        allow = {k: bool(ko.get(f"allow_{k}", False))
+                 for k in ("pads", "vias", "tracks", "pours")}
+        named: list[str] = []
         for lname in layers:
-            layer = pkg.copper.get(lname)
-            if layer is None:
-                continue
-            n = sum(1 for d in layer.draws if seg_hits_rect(d, inner))
-            n += sum(1 for f in layer.flashes if in_rect(f.x, f.y, inner))
-            n += sum(1 for x, y in layer.region_points if in_rect(x, y, inner))
+            layer = pkg.copper[lname]
+            n = 0
+            if not allow["tracks"]:
+                n += sum(1 for d in layer.draws if draw_hits_rect(d, inner))
+            for f in layer.flashes:
+                kind = flash_kind(f)
+                if kind and allow[kind + "s"]:
+                    continue
+                if kind is None and allow["pads"] and allow["vias"]:
+                    continue
+                if flash_hits_rect(f, inner):
+                    n += 1
+                    if f.component:
+                        named.append(f"{f.component}.{f.pin or '?'}")
+            if not allow["pours"]:
+                n += sum(1 for poly in layer.regions if region_hits_rect(poly, inner))
             if n:
                 hits[lname] = n
         if hits:
             detail = ", ".join(f"{k}:{v}" for k, v in hits.items())
+            if named:
+                detail += " (pads " + ", ".join(sorted(set(named))[:6]) + ")"
             rep.bad(f"keepouts/{name}", f"copper found on {detail}")
             continue
         note = _frame_note(pkg)
@@ -846,8 +1387,538 @@ def check_rf_budget(pkg: FabPackage, cfg: dict, rep: Report) -> None:
             rep.ok(f"rf/{net}", f"{total:.1f}mm of {limit}mm")
 
 
+IPC_NC = "N/C"
+IPC_NET_WIDTH = 14
+
+
+def parse_ipc356(path: Path) -> tuple[dict[tuple[str, str], set[str]], dict[str, str]]:
+    """(ref, pin) -> nets, from the 317/327 records of an IPC-D-356 file.
+
+    Fixed columns (IPC-D-356A): record type 1-3, net 4-17, refdes 21-26,
+    '-' 27, pin 28-31. Vias (refdes VIA) carry no pin and are skipped; 367
+    records are non-plated holes. A net name longer than 14 characters does
+    not fit its field; `P  NNAMEn <full name>` parameter records alias it,
+    and are honoured when present.
+    """
+    nodes: dict[tuple[str, str], set[str]] = {}
+    alias: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("P "):
+            m = re.match(r"P\s+(NNAME\d+)\s+(\S.*)$", line)
+            if m:
+                alias[m.group(1)] = m.group(2).strip()
+            continue
+        if line[:3] not in ("317", "327") or len(line) < 28:
+            continue
+        ref = line[20:26].strip()
+        if not ref or ref == "VIA" or line[26] != "-":
+            continue
+        net = line[3:17].strip()
+        pin = line[27:31].strip()
+        nodes.setdefault((ref, pin), set()).add(alias.get(net, net))
+    return nodes, alias
+
+
+def check_netlist(pkg: FabPackage, cfg: dict, rep: Report) -> None:
+    """Level 0, run on what ships: the package's netlist against netlist.csv.
+
+    The round-trip diff in the build proves the SCHEMATIC matches
+    netlist.csv. Fifteen passes rewrite the board after that. This proves
+    the netlist the fab will e-test against (the IPC-D-356 export) still
+    says what netlist.csv says: every (ref, pin) on its net, nothing extra.
+    `[[pin_alias]]` entries in board.toml are applied the way the schematic
+    generator applies them (`lib_pin` renames the pad, `skip` drops it).
+    """
+    if not pkg.ipc356:
+        rep.skip("netlist", "no IPC-D-356 netlist (.d356/.ipc) in the package -- "
+                            "nothing proves the shipped copper matches netlist.csv")
+        return
+    if pkg.netlist_csv is None or not pkg.netlist_csv.exists():
+        rep.skip("netlist", "no netlist.csv given (--netlist, or beside the config)")
+        return
+
+    import csv
+    import io
+
+    alias: dict[tuple[str, str], str] = {}
+    skip: set[tuple[str, str]] = set()
+    for e in cfg.get("pin_alias") or []:
+        node = (str(e.get("ref", "")), str(e.get("pin", "")))
+        if e.get("lib_pin"):
+            alias[node] = str(e["lib_pin"])
+        if e.get("skip"):
+            skip.add(node)
+
+    expected: dict[tuple[str, str], str] = {}
+    nc_nodes: set[tuple[str, str]] = set()
+    text = pkg.netlist_csv.read_text(encoding="utf-8-sig")
+    for raw_f in csv.reader(io.StringIO(text, newline="")):
+        if not raw_f or not any(c.strip() for c in raw_f):
+            continue
+        if raw_f[0].lstrip().startswith("#"):
+            continue
+        f = [x.strip() for x in raw_f]
+        if [x.lower() for x in f[:3]] == ["net", "refdes", "pin"]:
+            continue
+        if len(f) < 3 or not f[0] or not f[1] or not f[2]:
+            continue
+        net, ref, pin = f[0], f[1], f[2]
+        node = (ref, pin)
+        if node in skip:
+            continue
+        mapped = (ref, alias.get(node, pin))
+        if net == "NC":
+            nc_nodes.add(mapped)
+        else:
+            expected[mapped] = net
+
+    for path in pkg.ipc356:
+        actual, nnames = parse_ipc356(path)
+        name = f"netlist/{path.name}"
+        problems: list[str] = []
+        for node, net in sorted(expected.items()):
+            got = actual.get(node)
+            if not got:
+                problems.append(f"{node[0]}.{node[1]} ({net}): not in the package")
+                continue
+            # A name over 14 characters is cut to fit its field, and KiCad keeps
+            # the TAIL, upper-cased (`unconnected-(J1-LONG_SUPPLY_NET-Pad1)`
+            # is written `PPLY_NET-PAD1)`). Either end is accepted, in the
+            # file's case, unless an NNAME alias carried the full name.
+            if len(net) <= IPC_NET_WIDTH or net in nnames.values():
+                wants = {net, net.upper()}
+            else:
+                wants = {net[:IPC_NET_WIDTH], net[:IPC_NET_WIDTH].upper(),
+                         net[-IPC_NET_WIDTH:], net[-IPC_NET_WIDTH:].upper()}
+            if len(got) != 1 or not (got & wants):
+                problems.append(f"{node[0]}.{node[1]}: package says "
+                                f"{'/'.join(sorted(got))}, netlist.csv says {net}")
+        for node in sorted(nc_nodes):
+            got = actual.get(node)
+            # N/C, or KiCad's own single-pad net for a pad that connects to
+            # nothing (`unconnected-(...-Pad<pin>)`, whole or cut to its tail):
+            # both say the same thing, and a package exported before the
+            # exporter marked them N/C is not wrong for it.
+            if got and all(g == IPC_NC or g.lower().startswith("unconnected-")
+                           or re.search(rf"-PAD{re.escape(node[1].upper())}\)(#\d+)?$",
+                                        g.upper()) for g in got):
+                continue
+            if got and not (got <= {IPC_NC}):
+                problems.append(f"{node[0]}.{node[1]}: package says "
+                                f"{'/'.join(sorted(got))}, netlist.csv says NC")
+        for node, nets in sorted(actual.items()):
+            if node in expected or node in nc_nodes or nets <= {IPC_NC}:
+                continue
+            problems.append(f"{node[0]}.{node[1]} on {'/'.join(sorted(nets))}: "
+                            f"not in netlist.csv")
+        if problems:
+            rep.bad(name, f"{len(problems)} mismatch(es): " + "; ".join(problems[:8])
+                    + (" ..." if len(problems) > 8 else ""))
+        else:
+            on_nets = sum(1 for n in actual.values() if n != {IPC_NC})
+            rep.ok(name, f"{len(expected)} netlist.csv pins all on their nets, "
+                         f"{on_nets} package pins, none extra")
+
+
+def _pad_pattern_match(ref: str | None, pin: str | None, patterns: list[str]) -> bool:
+    """Match a pad (ref, pin) against 'Ref.Pad' or 'Ref' glob patterns."""
+    if not ref:
+        return False
+    from fnmatch import fnmatch
+
+    full = f"{ref}.{pin}" if pin else None
+    for raw in patterns:
+        pat = str(raw).strip()
+        if not pat:
+            continue
+        if "." in pat:
+            if full is not None and fnmatch(full, pat):
+                return True
+        elif fnmatch(ref, pat):
+            return True
+    return False
+
+
+def check_vias_in_pads(pkg: FabPackage, cfg: dict, rep: Report) -> None:
+    """Flag any non-exempt via whose copper/drill encroaches on an SMD mask opening.
+
+    Reads the exported drill file(s), F_Mask / B_Mask gerbers, and copper ViaPad
+    flashes (to get each via's exact outer copper radius). Catches both same-side
+    via-in-pad and cross-layer collisions (e.g. a via under an opposite-side SMD
+    pad or fiducial).
+    """
+    if not pkg.mask or not pkg.drill_files:
+        rep.skip("vias/in-pad", "need solder mask (F_Mask/B_Mask) and drill file")
+        return
+    route_cfg = cfg.get("route") or {}
+    if route_cfg.get("forbid_via_in_pad") is False:
+        rep.skip("vias/in-pad", "forbid_via_in_pad = false in config")
+        return
+
+    # Collect ViaPad flashes from outer copper layers so we know each via's
+    # true copper diameter (a board can mix 0.45 mm fanout vias and 0.6 mm vias).
+    via_cu_flashes: list[Flash] = []
+    for cname in ("F_Cu", "B_Cu"):
+        clayer = pkg.copper.get(cname)
+        if not clayer:
+            continue
+        for f in clayer.flashes:
+            if f.aperture.function and "via" in f.aperture.function.lower():
+                via_cu_flashes.append(f)
+
+    # Identify which holes are vias vs component/mounting holes.
+    has_drill_x2 = any(h.function for h in pkg.holes)
+    via_holes: list[Hole] = []
+    comp_holes: list[Hole] = []
+    max_via_drill = float(route_cfg.get("max_via_drill_mm", 0.55))
+    for h in pkg.holes:
+        if not h.plated:
+            comp_holes.append(h)
+            continue
+        if has_drill_x2:
+            if h.function and "via" in h.function.lower():
+                via_holes.append(h)
+            else:
+                comp_holes.append(h)
+        elif via_cu_flashes:
+            if any(math.hypot(h.x - vf.x, h.y - vf.y) <= 0.05 for vf in via_cu_flashes):
+                via_holes.append(h)
+            else:
+                comp_holes.append(h)
+        else:
+            if h.diameter <= max_via_drill:
+                via_holes.append(h)
+            else:
+                comp_holes.append(h)
+
+    if not via_holes:
+        rep.ok("vias/in-pad", "0 vias to check")
+        return
+
+    # Resolve each via's copper radius (outer pad if found in F_Cu/B_Cu, else drill).
+    vias: list[tuple[Hole, float]] = []
+    for h in via_holes:
+        cu_r = h.diameter / 2.0
+        for vf in via_cu_flashes:
+            if math.hypot(h.x - vf.x, h.y - vf.y) <= 0.05:
+                hw, hh = flash_half_extent(vf.aperture)
+                cu_r = max(cu_r, hw, hh)
+                break
+        else:
+            # No X2 ViaPad tag: look for a concentric circular copper flash sized
+            # like a via annular ring on F_Cu/B_Cu.
+            for cname in ("F_Cu", "B_Cu"):
+                clayer = pkg.copper.get(cname)
+                if not clayer:
+                    continue
+                for cf in clayer.flashes:
+                    if (
+                        cf.aperture.shape == "C"
+                        and cf.aperture.params
+                        and math.hypot(h.x - cf.x, h.y - cf.y) <= 0.05
+                        and h.diameter <= cf.aperture.params[0] <= h.diameter + 0.6
+                    ):
+                        cu_r = max(cu_r, cf.aperture.params[0] / 2.0)
+                        break
+        vias.append((h, cu_r))
+
+    allow_pats = [str(x) for x in (route_cfg.get("allow_via_in_pad") or [])]
+    no_via_pats = [str(x) for x in (route_cfg.get("no_via_pads") or [])]
+    fanout_thermals = {
+        (str(tv.get("ref", "")), str(tv.get("pad", "")))
+        for tv in ((cfg.get("fanout") or {}).get("thermal_vias") or [])
+        if isinstance(tv, dict) and tv.get("ref") and tv.get("pad") is not None
+    }
+    thermal_rects = cfg.get("thermal_vias") or []
+
+    def is_exempt(h: Hole, ref: str | None, pin: str | None) -> bool:
+        if _pad_pattern_match(ref, pin, no_via_pats):
+            return False
+        if _pad_pattern_match(ref, pin, allow_pats):
+            return True
+        if ref and pin and (ref, pin) in fanout_thermals:
+            return True
+        if any(in_rect(h.x, h.y, r) for r in thermal_rects):
+            return True
+        return False
+
+    violations: list[str] = []
+    exempt_count = 0
+    for mname in sorted(pkg.mask):
+        mlayer = pkg.mask[mname]
+        cu_pair = pkg.copper.get("F_Cu" if mname == "F_Mask" else "B_Cu")
+        cu_pins: list[tuple[float, float, str, str | None]] = []
+        if cu_pair:
+            for cf in cu_pair.flashes:
+                if cf.component:
+                    cu_pins.append((cf.x, cf.y, cf.component, cf.pin))
+
+        for mf in mlayer.flashes:
+            if mf.aperture.function and "via" in mf.aperture.function.lower():
+                continue
+            # Skip THT / NPTH pads (their own component/mounting drill sits here).
+            if any(math.hypot(mf.x - ch.x, mf.y - ch.y) <= 0.05 for ch in comp_holes):
+                continue
+            ref, pin = mf.component, mf.pin
+            if ref is None or pin is None:
+                for cx, cy, cref, cpin in cu_pins:
+                    if math.hypot(mf.x - cx, mf.y - cy) <= 0.05:
+                        if ref is None:
+                            ref = cref
+                        if pin is None and (ref == cref):
+                            pin = cpin
+                        break
+            for h, cu_r in vias:
+                d = point_to_flash_dist(h.x, h.y, mf)
+                if d < cu_r - 1e-4:
+                    if is_exempt(h, ref, pin):
+                        exempt_count += 1
+                        continue
+                    label = f"{ref}.{pin}" if (ref and pin) else (ref or "pad")
+                    kind = "drill" if d < h.diameter / 2.0 - 1e-4 else "copper"
+                    violations.append(
+                        f"{mname} {label} ({h.x:.2f},{h.y:.2f} {kind})"
+                    )
+        for poly in mlayer.regions:
+            for h, cu_r in vias:
+                d = point_to_polygon_dist(h.x, h.y, poly)
+                if d < cu_r - 1e-4:
+                    if is_exempt(h, None, None):
+                        exempt_count += 1
+                        continue
+                    kind = "drill" if d < h.diameter / 2.0 - 1e-4 else "copper"
+                    violations.append(f"{mname} region ({h.x:.2f},{h.y:.2f} {kind})")
+
+    if violations:
+        shown = "; ".join(violations[:6])
+        more = f" (+{len(violations) - 6} more)" if len(violations) > 6 else ""
+        rep.bad(
+            "vias/in-pad",
+            f"{len(violations)} via(s) encroach on SMD solder mask opening(s): {shown}{more}",
+        )
+    else:
+        note = f" ({exempt_count} exempt)" if exempt_count else ""
+        rep.ok(
+            "vias/in-pad",
+            f"{len(via_holes)} via(s) clear of SMD mask openings on "
+            f"{'/'.join(sorted(pkg.mask))}{note}",
+        )
+
+
+def check_assembly(pkg: FabPackage, cfg: dict, rep: Report) -> None:
+    """The BOM and CPL carry a verdict from the fab's own data, for these bytes.
+
+    assembly_check.py compares every placement with the footprint JLCPCB's
+    library holds for the part, the pinout with its symbol, and the stock
+    with the batch, and writes build/assembly.json. A package whose assembly
+    files were never checked, failed, or were re-exported since, is not one
+    to order: the gerbers passing says nothing about which way round the
+    charger goes on.
+    """
+    jlc = (cfg.get("fab") or {}).get("jlc") or {}
+    if not jlc.get("bom_csv"):
+        rep.skip("assembly", "no [fab.jlc] in config: bare boards only")
+        return
+    import hashlib
+
+    jdir = pkg.root / "jlcpcb"
+    bom = sorted(jdir.glob("*_BOM.csv")) if jdir.is_dir() else []
+    cpl = sorted(jdir.glob("*_CPL.csv")) if jdir.is_dir() else []
+    if len(bom) != 1 or len(cpl) != 1:
+        rep.bad("assembly", f"[fab.jlc] is declared but {jdir} holds {len(bom)} BOM and "
+                            f"{len(cpl)} CPL file(s) -- run `make export`")
+        return
+    if jlc.get("library_check") is False:
+        rep.skip("assembly", "[fab.jlc] library_check = false: placements were NOT "
+                             "compared with JLC's library")
+        return
+    verdict_path = (pkg.config_dir or pkg.root.parent) / "build" / "assembly.json"
+    if not verdict_path.exists():
+        rep.bad("assembly", "the BOM/CPL have no verdict: rotation, origin, pinout and "
+                            "stock were never checked against JLC's own data -- run "
+                            "`make assembly` (needs the network)")
+        return
+    try:
+        v = json.loads(verdict_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        rep.bad("assembly", f"{verdict_path.name} is not valid JSON ({exc})")
+        return
+
+    def digest(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    if v.get("bom_sha256") != digest(bom[0]) or v.get("cpl_sha256") != digest(cpl[0]):
+        rep.bad("assembly", "the BOM/CPL changed since they were checked (the verdict "
+                            "is for different bytes) -- run `make assembly` again")
+        return
+    if not v.get("passed"):
+        fails = v.get("failures") or []
+        why = "; ".join(fails[:3]) + (" ..." if len(fails) > 3 else "")
+        if not v.get("stock_checked", True):
+            why = (why + "; " if why else "") + "stock was not checked"
+        rep.bad("assembly", f"assembly check FAILED: {why}")
+        return
+    import datetime
+
+    max_age = float(jlc.get("stock_max_age_days", 30))
+    try:
+        age = (datetime.datetime.now(datetime.timezone.utc)
+               - datetime.datetime.fromisoformat(v["checked_at"])).total_seconds() / 86400
+    except (KeyError, ValueError):
+        rep.bad("assembly", "verdict carries no readable checked_at date")
+        return
+    if age > max_age:
+        rep.bad("assembly", f"stock was checked {age:.0f} days ago (limit "
+                            f"{max_age:g}, [fab.jlc] stock_max_age_days) -- run "
+                            f"`make assembly` again before ordering")
+        return
+    acc = len(v.get("accepted") or [])
+    rep.ok("assembly", f"{v.get('placements')} placement(s) match JLC's library, pinouts "
+                       f"agree, stock covers {v.get('boards')} board(s) "
+                       f"({v['checked_at'][:10]})" + (f"; {acc} accepted" if acc else ""))
+
+
+def check_critical_nets(pkg: FabPackage, cfg: dict, rep: Report) -> None:
+    """[[route.critical]] held against the copper the fab will plot.
+
+    The board-side gate (scripts/build/critical_nets.py) reads the .kicad_pcb;
+    this reads the gerbers, with its own geometry, so the two can disagree.
+    A net's tracks are the stroked draws carrying its net attribute, its
+    vias the via-pad flashes, its pads the flashes that name a component.
+    The plane test asks whether ANY region on the named layer lies under the
+    track: a gerber region does not say which net it is.
+    """
+    route = cfg.get("route") or {}
+    if not route.get("critical") and not route.get("critical_none"):
+        rep.skip("critical/nets", "no [[route.critical]] class and no [route] critical_none")
+        return
+    if route.get("critical_none") and not route.get("critical"):
+        rep.ok("critical/nets", f"none declared: {route['critical_none']}")
+        return
+    if pkg.netlist_csv is None:
+        rep.bad("critical/nets", "needs netlist.csv (--netlist) to resolve the class patterns")
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "build"))
+    try:
+        import _critical
+    except ImportError as exc:
+        rep.bad("critical/nets", f"cannot read the class rules ({exc})")
+        return
+    try:
+        crit = _critical.load(cfg, _critical.net_names(pkg.netlist_csv))
+    except _critical.CriticalError as exc:
+        rep.bad("critical/nets", str(exc))
+        return
+
+    STEP = 0.1
+    length: dict[str, float] = {}
+    for c in crit.classes:
+        allowed = {_critical.canon_layer(x) for x in (c.layers or [])}
+        plane = None
+        if c.over_plane:
+            plane = pkg.copper.get(_critical.canon_layer(c.over_plane["layer"]))
+        for net in c.nets:
+            tag = f"critical/{c.name}/{net}"
+            draws = [(ln, d) for ln, layer in pkg.copper.items() for d in layer.draws
+                     if d.net == net and not d.in_region]
+            vias = {(round(fl.x, 3), round(fl.y, 3))
+                    for layer in pkg.copper.values() for fl in layer.flashes
+                    if fl.net == net and "viapad" in (fl.aperture.function or "").lower()}
+            own_pads = [(ln, fl) for ln, layer in pkg.copper.items() for fl in layer.flashes
+                        if fl.net == net and fl.component]
+            total = sum(d.length for _ln, d in draws)
+            length[net] = total
+            if not draws:
+                if len(own_pads) > 1:
+                    rep.bad(tag, "no track carries this net in the gerbers")
+                else:
+                    rep.skip(tag, "no track and at most one pad in the gerbers")
+                continue
+            bad: list[str] = []
+            widths = [d.width for _ln, d in draws if d.width is not None]
+            if c.width_mm is not None and widths and min(widths) < c.width_mm - 1e-6:
+                bad.append(f"a track is {min(widths):.3f} mm wide (class {c.width_mm:g})")
+            used = {_critical.canon_layer(ln) for ln, _d in draws}
+            if allowed and used - allowed:
+                bad.append(f"tracks on {sorted(used - allowed)} (class allows {sorted(allowed)})")
+            if c.max_vias is not None and len(vias) > c.max_vias:
+                bad.append(f"{len(vias)} via(s) (class allows {c.max_vias})")
+            if c.max_length_mm is not None and total > c.max_length_mm + 1e-6:
+                bad.append(f"{total:.2f} mm of track (class allows {c.max_length_mm:g})")
+            min_clear, clear_to = None, ""
+            worst_gap = 0.0
+            if c.over_plane and plane is None:
+                bad.append(f"no {c.over_plane['layer']} gerber to run over")
+            boxes = []
+            if plane is not None:
+                for poly in plane.regions:
+                    xs = [p[0] for p in poly]
+                    ys = [p[1] for p in poly]
+                    boxes.append((min(xs), min(ys), max(xs), max(ys), poly))
+            for ln, d in draws:
+                n = max(1, int(math.ceil(d.length / STEP)))
+                step = d.length / n
+                hw = (d.width or 0.0) / 2.0
+                run = 0.0
+                layer = pkg.copper[ln]
+                for k in range(n + 1):
+                    x = d.x1 + (d.x2 - d.x1) * k / n
+                    y = d.y1 + (d.y2 - d.y1) * k / n
+                    if c.clearance_mm is not None and not any(
+                            pl == ln and point_to_flash_dist(x, y, fl) <= c.escape_mm
+                            for pl, fl in own_pads):
+                        for o in layer.draws:
+                            if o.net == net or o.in_region or o.width is None:
+                                continue
+                            dist = _pt_seg_dist(x, y, o.x1, o.y1, o.x2, o.y2) - hw - o.width / 2.0
+                            if min_clear is None or dist < min_clear:
+                                min_clear, clear_to = dist, f"track of {o.net or '(no net)'}"
+                        for o in layer.flashes:
+                            if o.net == net:
+                                continue
+                            dist = point_to_flash_dist(x, y, o) - hw
+                            if min_clear is None or dist < min_clear:
+                                min_clear, clear_to = dist, (f"pad {o.component}.{o.pin}" if o.component
+                                                             else f"via of {o.net or '(no net)'}")
+                    if plane is not None:
+                        over = any(bx0 <= x <= bx1 and by0 <= y <= by1 and point_in_polygon(x, y, poly)
+                                   for bx0, by0, bx1, by1, poly in boxes)
+                        if over:
+                            run = 0.0
+                        else:
+                            run = run + step if k > 0 else 0.0
+                            worst_gap = max(worst_gap, run)
+            if c.clearance_mm is not None and min_clear is not None \
+                    and min_clear < c.clearance_mm - 1e-6:
+                bad.append(f"{min_clear:.3f} mm from a {clear_to} (class wants {c.clearance_mm:g})")
+            if plane is not None and worst_gap > c.over_plane["max_gap_mm"] + 1e-6:
+                bad.append(f"{worst_gap:.2f} mm of track with no copper under it on "
+                           f"{c.over_plane['layer']} (class allows {c.over_plane['max_gap_mm']:g})")
+            said = [f"{total:.2f} mm", f"{len(vias)} via(s)", "/".join(sorted(used))]
+            if widths:
+                said.append(f"w>={min(widths):.2f}")
+            if min_clear is not None:
+                said.append(f"clear {min_clear:.2f}")
+            if plane is not None:
+                said.append(f"plane gap {worst_gap:.2f}")
+            if bad:
+                rep.bad(tag, "; ".join(bad))
+            else:
+                rep.ok(tag, ", ".join(said))
+        if c.max_skew_mm is not None and all(n in length for n in c.nets):
+            a, b_ = c.nets
+            skew = abs(length[a] - length[b_])
+            if skew > c.max_skew_mm + 1e-6:
+                rep.bad(f"critical/{c.name}/skew", f"{a} and {b_} differ by {skew:.2f} mm "
+                                                    f"(class allows {c.max_skew_mm:g})")
+            else:
+                rep.ok(f"critical/{c.name}/skew", f"{skew:.2f} mm")
+
+
 CHECKS = [
     check_package_sane,
+    check_source,
+    check_netlist,
     check_frame,
     check_planes_clean,
     check_power_widths,
@@ -856,7 +1927,10 @@ CHECKS = [
     check_fiducials,
     check_keepouts,
     check_thermal_vias,
+    check_vias_in_pads,
     check_rf_budget,
+    check_critical_nets,
+    check_assembly,
 ]
 
 
@@ -888,13 +1962,6 @@ min_width_mm = 0.30
 # into short segments they stay connected — and still fail min_width_mm.
 # plane_fed = ["GND", "+3V3"]
 # stub_max_mm = 3.0
-# Nets fed by an inner plane have legitimately thin surface stubs (a pad
-# escape into a via). List them here to exempt segments up to stub_max_mm;
-# longer runs are still held to min_width_mm, and more than
-# stub_total_max_mm of exempted copper on one net+layer fails anyway.
-# plane_fed = ["GND", "+3V3"]
-# stub_max_mm = 2.0
-# stub_total_max_mm = 10.0
 
 [frame]
 # Guards against the checker inspecting the wrong region. Every rectangle
@@ -955,13 +2022,20 @@ def main(argv: list[str] | None = None) -> int:
         description="Check a KiCad fab package against what you meant to build.",
     )
     ap.add_argument("package", nargs="?", help="directory containing the exported gerbers")
-    ap.add_argument("-c", "--config", default="board.toml", help="rules file")
+    ap.add_argument("-c", "--config", default=None,
+                    help="rules file (default: board.toml, optional; one you NAME must exist)")
+    ap.add_argument("--netlist", default=None,
+                    help="netlist.csv to hold the package's IPC-D-356 netlist to "
+                         "(default: netlist.csv beside the config, if present)")
+    ap.add_argument("--board", default=None,
+                    help="the .kicad_pcb this package was exported from; FAIL if it "
+                         "has changed since (export_fab.py stamps the package)")
     ap.add_argument("--init", action="store_true", help="write a starter board.toml and exit")
     ap.add_argument("--no-color", action="store_true")
     args = ap.parse_args(argv)
 
     if args.init:
-        dest = Path(args.config)
+        dest = Path(args.config or "board.toml")
         if dest.exists():
             print(f"{dest} already exists — not overwriting.", file=sys.stderr)
             return 1
@@ -979,7 +2053,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cfg: dict = {}
-    cfg_path = Path(args.config)
+    cfg_path = Path(args.config or "board.toml")
+    if args.config and not cfg_path.exists():
+        # Asked for by name and not there: every rule would SKIP and the gate
+        # would go green on a typo. Only the implicit default is optional.
+        print(f"Config not found: {cfg_path}", file=sys.stderr)
+        return 2
     if cfg_path.exists():
         cfg = tomllib.loads(cfg_path.read_text())
     else:
@@ -990,6 +2069,17 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     pkg = load_package(root)
+    if args.netlist:
+        netlist = Path(args.netlist)
+        if not netlist.exists():
+            print(f"Netlist not found: {netlist}", file=sys.stderr)
+            return 2
+        pkg.netlist_csv = netlist
+    else:
+        netlist = cfg_path.parent / "netlist.csv"
+        pkg.netlist_csv = netlist if netlist.exists() else None
+    pkg.board = Path(args.board) if args.board else None
+    pkg.config_dir = cfg_path.resolve().parent if cfg_path.exists() else None
     rep = Report()
     for check in CHECKS:
         try:

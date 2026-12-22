@@ -42,6 +42,13 @@ broken board:
 | Too few thermal vias under an exposed pad | No rule covers "enough". |
 | Keepout not actually clear, on any layer | You checked the layer you were looking at. |
 | RF trace over length budget | Nothing measures it. |
+| Vias in solder pads | Cheap assembly does not plug them, and the solder drains through. |
+| The package's netlist against your own | Give it an IPC-D-356 file and a `netlist.csv`: every pin is compared. |
+| A package older than the board | With `--board` and the exporter's `source.json`, a board changed since export fails. |
+| Missing copper layer | The export's job file says how many there are. |
+
+Gerbers are recognised by name (`-In1_Cu`), by the X2 attribute that says
+which layer they are, and by extension (`.gtl`, `.g1`, `.gbl`), in that order.
 
 ## The frame assertion
 
@@ -106,6 +113,17 @@ kicad-cli pcb export drill --output fab/ --format excellon board.kicad_pcb
 — a thin power trace, a signal on a plane layer, silkscreen off the board
 edge, copper in a keepout — and with `--check` runs the checker against it
 and asserts every planted defect is caught.
+
+`tests/test_validate_gerbers.py` holds the cases where a check once passed
+something it should have failed.
+
+## Where changes are made
+
+`validate_gerbers.py` is the same file as `scripts/validate_gerbers.py` in
+[pcb-agent](https://github.com/ramalamadingdong/pcb-agent), copied here so it
+can be used alone. Two of its checks need the rest of that repo and stay
+skipped without it: `assembly` (`[fab.jlc]`) and `critical/nets`
+(`[[route.critical]]`).
 
 ## Scope
 

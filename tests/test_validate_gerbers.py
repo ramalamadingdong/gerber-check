@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Tests for validate_gerbers.py, on gerbers written here as text.
+
+    python3 tests/test_validate_gerbers.py
+
+No KiCad and no dependencies (Python 3.11+, like the checker). Each case is a
+way a gate used to pass when it should have failed.
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import validate_gerbers as vg  # noqa: E402
+
+failures: list[str] = []
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    print(f"{'PASS' if cond else 'FAIL'}  {name}" + (f"  {detail}" if detail and not cond else ""))
+    if not cond:
+        failures.append(name)
+
+
+HEAD = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.300000*%\n%ADD11C,0.600000*%\n%ADD12R,2.000000X1.000000*%\n"
+
+
+def c(v: float) -> str:
+    return str(int(round(v * 1e6)))
+
+
+def region(pts) -> str:
+    out = f"G36*\nX{c(pts[0][0])}Y{c(pts[0][1])}D02*\n"
+    for x, y in pts[1:] + pts[:1]:
+        out += f"X{c(x)}Y{c(y)}D01*\n"
+    return out + "G37*\n"
+
+
+def track(x1, y1, x2, y2, ap=10) -> str:
+    return f"D{ap}*\nX{c(x1)}Y{c(y1)}D02*\nX{c(x2)}Y{c(y2)}D01*\n"
+
+
+def flash(x, y, ap) -> str:
+    return f"D{ap}*\nX{c(x)}Y{c(y)}D03*\n"
+
+
+OUTLINE = track(0, 0, 100, 0) + track(100, 0, 100, 80) + track(100, 80, 0, 80) + track(0, 80, 0, 0)
+KO = {"name": "antenna", "x1": 50.0, "y1": 30.0, "x2": 60.0, "y2": 40.0}
+FULL = [(1, 1), (99, 1), (99, 79), (1, 79)]
+# The same pour carved round the keepout, as KiCad plots it: one fractured
+# contour, the hole joined to the outside by a zero-width slit.
+CARVED = [(1, 1), (99, 1), (99, 79), (1, 79), (1, 30), (50, 30), (50, 40),
+          (60, 40), (60, 30), (1, 30)]
+
+
+def run(layers: dict[str, str], cfg: dict, board: str | None = None, stamp: str | None = None):
+    """Write a package, run every check, return {check: (status, detail)}.
+
+    board: contents of a board file to check the package against.
+    stamp: contents of the board the package claims to be exported from.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "fab"
+        root.mkdir()
+        (root / "b-Edge_Cuts.gbr").write_text(HEAD + OUTLINE + "M02*\n")
+        (root / "b.drl").write_text("M48\nMETRIC\nT1C0.300\n%\nT1\nX10.0Y10.0\nM30\n")
+        for fname, body in layers.items():
+            (root / fname).write_text(HEAD + body + "M02*\n")
+        pkg = vg.load_package(root)
+        if board is not None:
+            pkg.board = Path(td) / "b.kicad_pcb"
+            pkg.board.write_text(board)
+        if stamp is not None:
+            import hashlib
+            import json
+            (root / "source.json").write_text(json.dumps(
+                {"board": "b.kicad_pcb", "sha256": hashlib.sha256(stamp.encode()).hexdigest()}))
+        rep = vg.Report()
+        for chk in vg.CHECKS:
+            chk(pkg, cfg, rep)
+        return {r.check: (r.status, r.detail) for r in rep.results}
+
+
+def base_cfg(**ko_extra) -> dict:
+    return {"frame": {"outline_bbox": [0, 0, 100, 80]},
+            "keepouts": [{**KO, **ko_extra}]}
+
+
+def keepout_tests() -> None:
+    r = run({"b-F_Cu.gbr": region(FULL)}, base_cfg())
+    check("pour flooded across a keepout fails (no vertex inside it)",
+          r["keepouts/antenna"][0] == vg.FAIL, str(r["keepouts/antenna"]))
+
+    r = run({"b-F_Cu.gbr": region(CARVED)}, base_cfg())
+    check("pour carved round the keepout passes",
+          r["keepouts/antenna"][0] == vg.PASS, str(r["keepouts/antenna"]))
+
+    # 0.30 mm track, centreline 0.10 mm outside the keepout: 0.05 mm inside.
+    r = run({"b-F_Cu.gbr": track(40, 29.9, 70, 29.9)}, base_cfg())
+    check("track whose WIDTH reaches into the keepout fails",
+          r["keepouts/antenna"][0] == vg.FAIL, str(r["keepouts/antenna"]))
+    r = run({"b-F_Cu.gbr": track(40, 29.8, 70, 29.8)}, base_cfg())
+    check("track 0.05 mm clear of the keepout passes",
+          r["keepouts/antenna"][0] == vg.PASS, str(r["keepouts/antenna"]))
+
+    r = run({"b-F_Cu.gbr": flash(49.8, 35, 11)}, base_cfg())
+    check("round pad centred outside, copper inside, fails",
+          r["keepouts/antenna"][0] == vg.FAIL, str(r["keepouts/antenna"]))
+    r = run({"b-F_Cu.gbr": flash(49.2, 35, 12)}, base_cfg())
+    check("rectangular pad centred outside, copper inside, fails",
+          r["keepouts/antenna"][0] == vg.FAIL, str(r["keepouts/antenna"]))
+    r = run({"b-F_Cu.gbr": flash(48.9, 35, 12)}, base_cfg())
+    check("rectangular pad clear of the keepout passes",
+          r["keepouts/antenna"][0] == vg.PASS, str(r["keepouts/antenna"]))
+
+    r = run({"b-F_Cu.gbr": ""}, base_cfg(layers=["F.Cu"]))
+    check("dotted layer name (F.Cu) is the same layer",
+          r["keepouts/antenna"][0] == vg.PASS, str(r["keepouts/antenna"]))
+    r = run({"b-F_Cu.gbr": ""}, base_cfg(layers=["F_Cu", "B_Cu"]))
+    check("keepout layer missing from the package fails, not 'clear'",
+          r["keepouts/antenna"][0] == vg.FAIL, str(r["keepouts/antenna"]))
+
+    # G02/G03 arc bulging into the keepout (chord outside at y=29, arc bulges up to y=33).
+    arc_body = (
+        "G75*\nD10*\n"
+        f"X{c(45)}Y{c(29)}D02*\n"
+        f"G02X{c(65)}Y{c(29)}I{c(10)}J{c(-10.5)}D01*\n"
+        "G01*\n"
+    )
+    r = run({"b-F_Cu.gbr": arc_body}, base_cfg())
+    check("G02/G03 arc bulging into keepout fails",
+          r["keepouts/antenna"][0] == vg.FAIL, str(r["keepouts/antenna"]))
+
+    # Clear-polarity (%LPC*%) region over keepout is ignored (does not add copper).
+    clear_body = "%LPC*%\n" + region(FULL) + "%LPD*%\n"
+    r = run({"b-F_Cu.gbr": clear_body}, base_cfg())
+    check("LPC clear-polarity region over keepout is not counted as copper",
+          r["keepouts/antenna"][0] == vg.PASS, str(r["keepouts/antenna"]))
+
+    # Dotted plane layer name ("In1.Cu") is normalized like keepout layers.
+    r = run({"b-F_Cu.gbr": "", "b-In1_Cu.gbr": track(10, 10, 20, 10)},
+            {"layers": {"planes": ["In1.Cu"]}})
+    check("dotted plane name (In1.Cu) catches stray tracks",
+          r["planes/In1.Cu"][0] == vg.FAIL, str(r.get("planes/In1.Cu")))
+
+
+def package_tests() -> None:
+    three = {f"b-{n}.gbr": "" for n in ("F_Cu", "In1_Cu", "B_Cu")}
+    r = run(three, {"build": {"layers": 4}})
+    check("3 copper layers on a 4-layer board fails",
+          r["package/copper"][0] == vg.FAIL, str(r["package/copper"]))
+    r = run(three, {"build": {"layers": 3}})
+    check("matching layer count passes", r["package/copper"][0] == vg.PASS)
+    r = run(three, {})
+    check("no [build] layers: count is SKIP, not PASS",
+          r.get("package/layer-count", ("",))[0] == vg.SKIP)
+    r = run({"old-F_Cu.gbr": "", "new-F_Cu.gbr": ""}, {})
+    check("two files for one layer fails",
+          r.get("package/duplicates", ("",))[0] == vg.FAIL)
+
+
+def source_tests() -> None:
+    cu = {"b-F_Cu.gbr": ""}
+    r = run(cu, {}, board="(kicad_pcb v1)", stamp="(kicad_pcb v1)")
+    check("package exported from the board as it is now passes", r["package/source"][0] == vg.PASS)
+    r = run(cu, {}, board="(kicad_pcb v2 re-routed)", stamp="(kicad_pcb v1)")
+    check("package from an older board fails", r["package/source"][0] == vg.FAIL)
+    r = run(cu, {}, board="(kicad_pcb v1)")
+    check("package with no source stamp fails when a board is named",
+          r["package/source"][0] == vg.FAIL)
+    r = run(cu, {})
+    check("no --board: source is SKIP, not PASS", r["package/source"][0] == vg.SKIP)
+
+
+def config_tests() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "fab"
+        root.mkdir()
+        (root / "b-F_Cu.gbr").write_text(HEAD + "M02*\n")
+        rc = vg.main([str(root), "-c", str(Path(td) / "nope.toml"), "--no-color"])
+        check("a config named with -c that does not exist is an error", rc == 2, f"rc={rc}")
+        rc = vg.main([str(root), "--netlist", str(Path(td) / "nope.csv"), "--no-color"])
+        check("a missing --netlist path is an error", rc == 2, f"rc={rc}")
+
+
+def netlist_ipc_tests() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "fab"
+        root.mkdir()
+        (root / "b-Edge_Cuts.gbr").write_text(HEAD + OUTLINE + "M02*\n")
+        (root / "b-F_Cu.gbr").write_text(HEAD + "M02*\n")
+        (root / "b.drl").write_text("M48\nMETRIC\nT1C0.300\n%\nT1\nX10.0Y10.0\nM30\n")
+        # IPC-D-356 records: col 1-3 type, 4-17 net, 21-26 ref, 27 '-', 28-31 pin.
+        (root / "b.d356").write_text(
+            "P  JOB   test\n"
+            f"327{'GND':<14}   {'U1':<6}-{'1':<4}A00X+010000Y+010000X0100Y0100R000 S0\n"
+            f"327{'SIG':<14}   {'U1':<6}-{'2':<4}A00X+012000Y+010000X0100Y0100R000 S0\n"
+            f"327{'N/C':<14}   {'U1':<6}-{'3':<4}A00X+014000Y+010000X0100Y0100R000 S0\n"
+            "999\n"
+        )
+        nl = Path(td) / "netlist.csv"
+        nl.write_text(
+            "\ufeff# comment line\n"
+            "Net,RefDes,Pin,PinName,Note\n"
+            "GND,U1,1,GND,ok\n"
+            "SIG,U1,2,SIG,ok\n"
+            "NC,U1,3,RESERVED,floating\n",
+            encoding="utf-8",
+        )
+        pkg = vg.load_package(root)
+        pkg.netlist_csv = nl
+        rep = vg.Report()
+        vg.check_netlist(pkg, {}, rep)
+        res = {r.check: (r.status, r.detail) for r in rep.results}
+        check("IPC-D-356 netlist check handles UTF-8 BOM, # comments, and NC pins",
+              res["netlist/b.d356"][0] == vg.PASS, str(res.get("netlist/b.d356")))
+
+
+def fiducial_tests() -> None:
+    a = vg.worst_collinear_deviation([(0, 0), (1, 0.5), (50, 0)])
+    b = vg.worst_collinear_deviation([(0, 0), (50, 0), (1, 0.5)])
+    check("collinearity does not depend on list order", abs(a - b) < 1e-9, f"{a} vs {b}")
+    check("near-collinear triple measures ~0.5 mm", abs(a - 0.5) < 0.01, f"{a}")
+    sq = vg.worst_collinear_deviation([(0, 0), (40, 0), (0, 30)])
+    check("3-4-5 triangle: altitude on the hypotenuse (24)", abs(sq - 24.0) < 1e-6, f"{sq}")
+
+    # Fiducial pad radius overlapping a keepout on F_Cu fails; inner-only keepout passes.
+    fid_gbr = (
+        "%TA.AperFunction,FiducialPad,Local*%\n"
+        "%ADD20C,1.000000*%\n"
+        "%TD*%\n"
+        + flash(10, 10, 20) + flash(80, 10, 20) + flash(49.7, 35, 20)
+    )
+    fid_cfg = {
+        "frame": {"outline_bbox": [0, 0, 100, 80]},
+        "fiducials": {"count": 3, "min_collinear_deviation_mm": 1.0},
+        "keepouts": [{**KO, "layers": ["F_Cu"]}],
+    }
+    r = run({"b-F_Cu.gbr": fid_gbr}, fid_cfg)
+    check("fiducial pad radius overlapping F_Cu keepout fails",
+          r.get("fiducials/keepout", ("",))[0] == vg.FAIL, str(r.get("fiducials/keepout")))
+
+    fid_cfg_inner = {
+        "frame": {"outline_bbox": [0, 0, 100, 80]},
+        "fiducials": {"count": 3, "min_collinear_deviation_mm": 1.0},
+        "keepouts": [{**KO, "layers": ["In1_Cu"]}],
+    }
+    r = run({"b-F_Cu.gbr": fid_gbr, "b-In1_Cu.gbr": ""}, fid_cfg_inner)
+    check("fiducial on F_Cu clears an In1_Cu-only keepout",
+          "fiducials/keepout" not in r, str(r.get("fiducials/keepout")))
+
+
+def vias_in_pads_tests() -> None:
+    def run_vip(layers: dict[str, str], drl: str, cfg: dict):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "fab"
+            root.mkdir()
+            (root / "b-Edge_Cuts.gbr").write_text(HEAD + OUTLINE + "M02*\n")
+            (root / "b-PTH.drl").write_text(drl)
+            for fname, body in layers.items():
+                (root / fname).write_text(HEAD + body + "M02*\n")
+            pkg = vg.load_package(root)
+            rep = vg.Report()
+            vg.check_vias_in_pads(pkg, cfg, rep)
+            return {r.check: (r.status, r.detail) for r in rep.results}
+
+    via_drl = (
+        "M48\nMETRIC\n"
+        "; #@! TA.AperFunction,Plated,PTH,ViaDrill\n"
+        "T1C0.300\n"
+        "; #@! TA.AperFunction,Plated,PTH,ComponentDrill\n"
+        "T2C1.000\n%\n"
+        "T1\nX10.0Y10.0\n"
+        "T2\nX30.0Y30.0\nM30\n"
+    )
+    via_cu = (
+        "%TA.AperFunction,ViaPad*%\n%ADD30C,0.600000*%\n%TD*%\n"
+        + flash(10, 10, 30)
+        + "%TO.P,R1,1*%\n" + flash(10, 10, 12) + "%TD*%\n"
+        + "%TO.P,J1,1*%\n" + flash(30, 30, 11) + "%TD*%\n"
+    )
+    # 1. Via drill dead-center in F_Mask SMD pad R1.1 fails.
+    fmask_hit = "%TO.C,R1*%\n" + flash(10, 10, 12) + "%TD*%\n"
+    r = run_vip({"b-F_Cu.gbr": via_cu, "b-F_Mask.gbr": fmask_hit}, via_drl, {})
+    check("via drill inside F_Mask SMD pad fails",
+          r["vias/in-pad"][0] == vg.FAIL and "R1.1" in r["vias/in-pad"][1],
+          str(r["vias/in-pad"]))
+
+    # 2. Via copper annulus encroaching on RoundRect SMD pad fails even when drill is outside.
+    # RoundRect pad centered at (10.0, 10.0), hw=0.45, hh=0.475; via at (10.65, 10.0) has
+    # drill edge at 10.50 (clear) but copper edge at 10.35 (0.10 inside mask!).
+    rr_drl = (
+        "M48\nMETRIC\n; #@! TA.AperFunction,Plated,PTH,ViaDrill\nT1C0.300\n%\n"
+        "T1\nX10.65Y10.0\nM30\n"
+    )
+    rr_cu = (
+        "%TA.AperFunction,ViaPad*%\n%ADD30C,0.600000*%\n%TD*%\n"
+        + flash(10.65, 10.0, 30)
+    )
+    rr_mask = (
+        "%ADD20RoundRect,0.225000X-0.225000X-0.250000X0.225000X-0.250000"
+        "X0.225000X0.250000X-0.225000X0.250000X0*%\n"
+        "%TO.C,C5*%\n" + flash(10.0, 10.0, 20) + "%TD*%\n"
+    )
+    r = run_vip({"b-F_Cu.gbr": rr_cu, "b-F_Mask.gbr": rr_mask}, rr_drl, {})
+    check("via copper encroaching on RoundRect SMD mask opening fails",
+          r["vias/in-pad"][0] == vg.FAIL and "copper" in r["vias/in-pad"][1],
+          str(r["vias/in-pad"]))
+
+    # 3. Cross-layer collision: via colliding with B_Mask SMD pad fails.
+    bmask_hit = "%TO.C,LED5*%\n" + flash(10, 10, 12) + "%TD*%\n"
+    r = run_vip({"b-F_Cu.gbr": via_cu, "b-F_Mask.gbr": "", "b-B_Mask.gbr": bmask_hit}, via_drl, {})
+    check("cross-layer via colliding with B_Mask SMD pad fails",
+          r["vias/in-pad"][0] == vg.FAIL and "B_Mask LED5" in r["vias/in-pad"][1],
+          str(r["vias/in-pad"]))
+
+    # 4. Via clear of SMD mask openings (and THT component drill at 30,30) passes.
+    fmask_clear = (
+        "%TO.C,R1*%\n" + flash(20, 20, 12) + "%TD*%\n"
+        "%TO.C,J1*%\n" + flash(30, 30, 11) + "%TD*%\n"
+    )
+    r = run_vip({"b-F_Cu.gbr": via_cu, "b-F_Mask.gbr": fmask_clear}, via_drl, {})
+    check("via clear of SMD mask openings (THT drill ignored) passes",
+          r["vias/in-pad"][0] == vg.PASS, str(r["vias/in-pad"]))
+
+    # 5. allow_via_in_pad exempts matching pad; no_via_pads overrides allow_via_in_pad.
+    r = run_vip({"b-F_Cu.gbr": via_cu, "b-F_Mask.gbr": fmask_hit}, via_drl,
+                {"route": {"allow_via_in_pad": ["R1.1"]}})
+    check("allow_via_in_pad exempts matching pad",
+          r["vias/in-pad"][0] == vg.PASS and "1 exempt" in r["vias/in-pad"][1],
+          str(r["vias/in-pad"]))
+
+    r = run_vip({"b-F_Cu.gbr": via_cu, "b-F_Mask.gbr": fmask_hit}, via_drl,
+                {"route": {"allow_via_in_pad": ["R1.*"], "no_via_pads": ["R1.1"]}})
+    check("no_via_pads overrides allow_via_in_pad",
+          r["vias/in-pad"][0] == vg.FAIL, str(r["vias/in-pad"]))
+
+    # 6. [[thermal_vias]] rectangle exempts vias inside it (unless in no_via_pads).
+    r = run_vip({"b-F_Cu.gbr": via_cu, "b-F_Mask.gbr": fmask_hit}, via_drl,
+                {"thermal_vias": [{"name": "ep", "x1": 9.0, "y1": 9.0, "x2": 11.0, "y2": 11.0, "min_count": 1}]})
+    check("[[thermal_vias]] rectangle exempts vias inside it",
+          r["vias/in-pad"][0] == vg.PASS, str(r["vias/in-pad"]))
+
+    # 7. forbid_via_in_pad = false skips check.
+    r = run_vip({"b-F_Cu.gbr": via_cu, "b-F_Mask.gbr": fmask_hit}, via_drl,
+                {"route": {"forbid_via_in_pad": False}})
+    check("forbid_via_in_pad = false skips check",
+          r["vias/in-pad"][0] == vg.SKIP, str(r["vias/in-pad"]))
+
+
+def ledger_tests() -> None:
+    """[[silkscreen.accept]] and [[nets.power.accept]]: reasoned, narrow, never stale."""
+    over = {"b-F_Silkscreen.gbr": track(98, 20, 103, 20) + track(10, 10, 20, 10)}
+    r = run(over, {})
+    check("silk past the outline fails", r["silk/F_Silkscreen"][0] == vg.FAIL)
+    acc = {"name": "J3 overhang", "x1": 97, "y1": 15, "x2": 105, "y2": 25,
+           "reason": "edge connector body overhangs by design"}
+    r = run(over, {"silkscreen": {"accept": [acc]}})
+    check("an accepted overhang area passes and says so",
+          r["silk/F_Silkscreen"][0] == vg.PASS and "accepted" in r["silk/F_Silkscreen"][1]
+          and "silk/accept" not in r, str(r.get("silk/F_Silkscreen")))
+    r = run({"b-F_Silkscreen.gbr": track(98, 60, 103, 60)}, {"silkscreen": {"accept": [acc]}})
+    check("it does not excuse silk past the edge anywhere else",
+          r["silk/F_Silkscreen"][0] == vg.FAIL)
+    r = run({"b-F_Silkscreen.gbr": track(10, 10, 20, 10)}, {"silkscreen": {"accept": [acc]}})
+    check("an accept entry with nothing in it fails as stale",
+          r.get("silk/accept", ("",))[0] == vg.FAIL, str(r.get("silk/accept")))
+    r = run(over, {"silkscreen": {"accept": [{k: v for k, v in acc.items() if k != "reason"}]}})
+    check("an accept entry with no reason fails", r.get("silk/accept", ("",))[0] == vg.FAIL)
+
+    thin = {"b-F_Cu.gbr": "%TO.N,VBUS*%\n" + track(10, 10, 30, 10) + "%TD*%\n",
+            "b-B_Cu.gbr": ""}
+    pw = {"patterns": ["VBUS"], "min_width_mm": 0.5}
+    r = run(thin, {"nets": {"power": dict(pw)}})
+    check("a 0.3 mm trace on a 0.5 mm power net fails", r["power/width"][0] == vg.FAIL,
+          str(r["power/width"]))
+    ok = {"net": "VBUS", "min_width_mm": 0.3, "reason": "sense tap, 5 mA"}
+    r = run(thin, {"nets": {"power": dict(pw, accept=[ok])}})
+    check("[[nets.power.accept]] with a floor and a reason passes it and names it",
+          r["power/width"][0] == vg.PASS and "sense tap" in r["power/width"][1],
+          str(r["power/width"]))
+    r = run(thin, {"nets": {"power": dict(pw, accept=[dict(ok, min_width_mm=0.4)])}})
+    check("copper thinner than the accepted floor still fails", r["power/width"][0] == vg.FAIL)
+    r = run(thin, {"nets": {"power": dict(pw, accept=[ok, dict(ok, net="VSYS")])}})
+    check("an accept entry for a net with no thin copper fails as stale",
+          r["power/width"][0] == vg.FAIL and "match nothing" in r["power/width"][1])
+
+
+def layer_name_tests() -> None:
+    """No copper layer may be dropped because of how its file is named."""
+    six = ["b-F_Cu.gtl", "b-In1_Cu.g1", "b-In2_Cu.g2", "b-In3_Cu.g3", "b-In4_Cu.g4", "b-B_Cu.gbl"]
+    planes = {"layers": {"planes": ["In1_Cu", "In4_Cu"]}, "build": {"layers": 6}}
+    r = run({f: track(10, 10, 30, 10) for f in six}, planes)
+    check("per-layer extensions: all six copper layers are read", r["package/copper"][0] == vg.PASS,
+          str(r["package/copper"]))
+    check("a track on a plane is found in .g1 and .g4 files",
+          all(r.get(f"planes/{ly}", ("",))[0] == vg.FAIL for ly in ("In1_Cu", "In4_Cu")), str(r))
+    r = run({"board.gtl": region(FULL), "board.g1": region(FULL), "board.g2": region(FULL),
+             "board.gbl": region(FULL)}, {"build": {"layers": 4}})
+    check("a file named only by its extension is placed by it", r["package/copper"][0] == vg.PASS,
+          str(r["package/copper"]))
+
+    def x2(fn):
+        return f"%TF.FileFunction,{fn}*%\n" + region(FULL)
+    r = run({"one.gbr": x2("Copper,L1,Top"), "two.ger": x2("Copper,L2,Inr"),
+             "three.gbr": x2("Copper,L3,Inr"),
+             "four.gbr": "G04 #@! TF.FileFunction,Copper,L4,Bot*\n" + region(FULL)},
+            {"build": {"layers": 4}})
+    check("a file whose name says nothing is placed by what it says it is",
+          r["package/copper"] == (vg.PASS, "4 layers: B_Cu, F_Cu, In1_Cu, In2_Cu"), str(r["package/copper"]))
+    r = run({"b-F_Cu.gbr": region(FULL), "b-B_Cu.gbr": region(FULL), "b-In1_Cu.gbr": region(FULL),
+             "b-job.gbrjob": ""}, {})
+    check("an unreadable job file claims nothing", "package/job" not in r)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for f in ("b-F_Cu.gbr", "b-B_Cu.gbr"):
+            (root / f).write_text(HEAD + region(FULL) + "M02*\n")
+        (root / "b-job.gbrjob").write_text('{"GeneralSpecs": {"LayerNumber": 4}}')
+        rep = vg.Report()
+        vg.check_package_sane(vg.load_package(root), {}, rep)
+    check("fewer copper layers than the job file lists fails, with no [build] layers set",
+          any(x.check == "package/job" and x.status == vg.FAIL for x in rep.results))
+
+
+def main() -> int:
+    layer_name_tests()
+    keepout_tests()
+    ledger_tests()
+    package_tests()
+    source_tests()
+    config_tests()
+    netlist_ipc_tests()
+    fiducial_tests()
+    vias_in_pads_tests()
+    print(f"\n{len(failures)} failed" if failures else "\nall passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
