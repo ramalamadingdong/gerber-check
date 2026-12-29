@@ -34,6 +34,13 @@ broken board:
 
 | Check | Why nothing else sees it |
 | --- | --- |
+| A net in pieces, or two nets that touch | DRC judged the board before it was plotted. A pour nobody filled, a layer nobody wrote and a hole that is not in the drill file come after that. This follows the copper from pad to pad, through every layer and hole. |
+| Holes beside their pads, missing or of another size | The drill file is a file of its own, with an origin of its own. |
+| Pads the solder mask covers, or a mask or stencil that lies beside its pads | They are plotted by margins and rules that DRC has no opinion on. |
+| Parts that get no solder paste, one opening of the stencil over two nets | The same. |
+| Pours that are not there | The net still hangs together, on the router's thin tracks. |
+| An outline that is not closed, a line across the board that nobody announced | A fab guesses, or cuts there. |
+| A zip with other files in it than the ones you looked at | The zip is what you upload. |
 | Signal traces on a layer you declared a plane | DRC doesn't know it's a plane. Breaks the reference for anything routed over it. |
 | Power nets at default trace width | Generated netclass patterns (`VCC*`, `VDD*`, `+*V`) match none of the usual net names. Nothing errors, the traces just come out thin. |
 | Missing mounting holes | Not netlist objects. Nothing emits them unless you write the pass, nothing checks unless you write this. |
@@ -115,7 +122,8 @@ edge, copper in a keepout — and with `--check` runs the checker against it
 and asserts every planted defect is caught.
 
 `tests/test_validate_gerbers.py` holds the cases where a check once passed
-something it should have failed.
+something it should have failed. `tests/test_fab_package.py` damages a package
+one thing at a time, and asks for each whether it is found.
 
 ## Where changes are made
 
